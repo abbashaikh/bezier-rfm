@@ -104,7 +104,7 @@ def to_commands(pos, rot, grip):
 class Executor:
     """Turn one window per knot into 20 Hz commands: execute segments 0..m-1, hand knot m to the next window."""
 
-    def __init__(self, q0_pos, q0_rot, v0=None, t0=0.0, m=1):
+    def __init__(self, q0_pos, q0_rot, v0=None, t0=0.0, m=1, rest_start=False):
         """Start at a pose and velocity at time t0.
 
         Args:
@@ -113,10 +113,12 @@ class Executor:
             v0 (np.ndarray): Start velocity, shape (6,); None means rest.
             t0 (float): Time of the start knot in s.
             m (int): Segments executed per window.
+            rest_start (bool): Command i is sent at t = 0.05 (i + 1) (rest-start fits); else at t = 0.05 i.
 
         Returns:
             None: Nothing.
         """
+        self.shift = int(rest_start)
         self.q_pos, self.q_rot = np.asarray(q0_pos, float), np.asarray(q0_rot, float)
         self.v = np.zeros(6) if v0 is None else np.asarray(v0, float)
         self.t = float(t0)
@@ -143,12 +145,14 @@ class Executor:
             last (bool): Execute the whole window and close the end time.
 
         Returns:
-            tuple: Command indices (M,) and absolute actions (M, 7).
+            tuple: Command indices (M,) (command i is sent at grid time i + shift) and absolute actions (M, 7).
         """
         c, h = window_controls(window, self.q_pos, self.q_rot, self.v)
         n_seg = len(h) if last else self.m
         t_end = self.t + h[:n_seg].sum()
         idx = grid_steps(self.t, t_end, closed=last)
+        # With a rest start, the grid time t = 0 is the start pose itself and is not a command.
+        idx = idx[idx >= self.shift]
         t_rel = CONTROL_DT * idx - self.t
         pos, rot = (np.asarray(a) for a in _decode(c, jnp.asarray(h), jnp.asarray(t_rel)))
         cmds = to_commands(pos, rot, gripper_at(t_rel, h, window["gripper"]))
@@ -158,4 +162,4 @@ class Executor:
         h_next = h[k] if k < len(h) else h[-1]
         self.v = knot_velocity(c.q_pos[k], c.q_rot[k], c.h_pos[k], c.h_rot[k], h_next)
         self.q_pos, self.q_rot, self.t = c.q_pos[k], c.q_rot[k], t_end
-        return idx, cmds
+        return idx - self.shift, cmds

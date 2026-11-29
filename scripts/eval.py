@@ -107,7 +107,8 @@ def evaluate(path, model, stats, cfg, args, env_args):
     jobs += [{"demo": f"demo_{i}", "kind": "train"} for i in range(args.n_train)]
     t0 = time.time()
     results = rollout(env_args, str(args.source), jobs, policy, n_envs=args.n_envs, batch_size=args.n_envs,
-                      max_steps=args.max_steps, stop_on_success=True, m=args.m)
+                      max_steps=args.max_steps, stop_on_success=True, m=args.m,
+                      rest_start=cfg.get("rest_start", False))
     gaps = [tracking_gap(r) for r in results]
     test = [r["success"] for j, r in zip(jobs, results) if j["kind"] == "test"]
     train = [r["success"] for j, r in zip(jobs, results) if j["kind"] == "train"]

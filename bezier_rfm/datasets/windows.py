@@ -1,4 +1,5 @@
-"""Cut K-segment training windows from one clock fit per demo and grid, with a braking tail at the demo end (H27)."""
+"""Cut K-segment training windows from one clock fit per demo and grid, with a braking tail at the demo end (H27),
+or from fits whose actions already end with a brake-and-hold tail (H36)."""
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -141,7 +142,7 @@ def cut_windows(ext, k):
     w["H_pos"][:, -1] = q_pos[end] + rho[:, None] * log_pos
     w["H_rot"][:, -1] = q_rot[end] @ rot_exp(rho[:, None] * log_rot)
     w["knot"] = starts
-    w["n_tail"] = np.maximum(0, end - n_real)
+    w["n_tail"] = np.clip(end - n_real, 0, k)
     return w
 
 
@@ -162,14 +163,60 @@ def tail_travel(ext, w):
     return np.where(w["n_tail"] > 0, pos, 0.0), np.where(w["n_tail"] > 0, rot, 0.0)
 
 
+def real_knots(fit, t0, t_end_real):
+    """Return the number of segments of a tail-augmented fit that end at or before the last raw action.
+
+    Args:
+        fit (dict): Fit with h (L,).
+        t0 (float): Time of knot 0 of the fit, s.
+        t_end_real (float): Time of the last raw action, s.
+
+    Returns:
+        int: Segments that end at or before t_end_real; use it as n_real of cut_windows.
+    """
+    tau = t0 + np.r_[0.0, np.cumsum(fit["h"])]
+    return int(np.sum(tau <= t_end_real + 1e-9)) - 1
+
+
+def start_mask(w, t_start, t_end_real, grid):
+    """Keep windows that start before the last raw action, and on shifted grids only at interior knots (knot >= 1).
+
+    Args:
+        w (dict): Windows from cut_windows.
+        t_start (np.ndarray): Absolute start time of each window, s, shape (W,).
+        t_end_real (float): Time of the last raw action, s.
+        grid (int): Grid index; grid 0 keeps its rest-start window at knot 0.
+
+    Returns:
+        np.ndarray: Boolean mask, shape (W,).
+    """
+    return (t_start < t_end_real - 1e-9) & ((grid == 0) | (w["knot"] >= 1))
+
+
+def end_travel(w, ref_pos, ref_rot):
+    """Return the position and rotation distance of each window's end knot from a reference pose.
+
+    Args:
+        w (dict): Windows from cut_windows.
+        ref_pos (np.ndarray): Reference position, shape (3,).
+        ref_rot (np.ndarray): Reference rotation, shape (3, 3).
+
+    Returns:
+        tuple: Position distance (m), shape (W,), and rotation distance (rad), shape (W,); 0 for windows without tail.
+    """
+    pos = np.linalg.norm(w["q_pos"][:, -1] - ref_pos, axis=1)
+    rot = np.linalg.norm(rot_log(ref_rot.T @ w["q_rot"][:, -1]), axis=1)
+    return np.where(w["n_tail"] > 0, pos, 0.0), np.where(w["n_tail"] > 0, rot, 0.0)
+
+
 def window_targets(w, t0, gripper, obs, samples_per_seg=4):
     """Return the duration, logits, start velocity, gripper samples and observation pair of each window.
 
     Args:
         w (dict): Windows from cut_windows.
         t0 (float): Time of knot 0 of the fit in the demo, s.
-        gripper (np.ndarray): Raw gripper commands at 20 Hz, shape (N,).
-        obs (np.ndarray): Concatenated observations at 20 Hz, shape (N, D).
+        gripper (np.ndarray): Gripper commands at 20 Hz, row i at t = 0.05 i, shape (N,).
+        obs (np.ndarray): Concatenated observations at 20 Hz, row i at t = 0.05 i, shape (M, D).
         samples_per_seg (int): Gripper samples per segment, at u = i / samples_per_seg.
 
     Returns:
@@ -182,10 +229,9 @@ def window_targets(w, t0, gripper, obs, samples_per_seg=4):
     log_h = np.log(h)
     u = np.arange(samples_per_seg) / samples_per_seg
     t_g = starts_abs[:, None] + (tau[:, :-1, None] + u * h[:, :, None]).reshape(len(h), -1)
-    n = len(gripper)
-    # Latest recorded command at or before each sample time; past the demo end it is the last command.
-    g_idx = np.minimum(np.floor(t_g / CONTROL_DT + 1e-9).astype(int), n - 1)
-    o_idx = np.minimum(np.floor(starts_abs / CONTROL_DT + 1e-9).astype(int), n - 1)
+    # Latest recorded command at or before each sample time; past the demo end it is the last command (or observation).
+    g_idx = np.minimum(np.floor(t_g / CONTROL_DT + 1e-9).astype(int), len(gripper) - 1)
+    o_idx = np.minimum(np.floor(starts_abs / CONTROL_DT + 1e-9).astype(int), len(obs) - 1)
     v0 = np.stack([knot_velocity(w["q_pos"][i, 0], w["q_rot"][i, 0], w["H_pos"][i, 0], w["H_rot"][i, 0], h[i, 0])
                    for i in range(len(h))])
     return {

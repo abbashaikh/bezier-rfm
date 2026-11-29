@@ -1,4 +1,5 @@
-"""H29: run the grid-0 dataset windows through the receding executor as an oracle policy and check the commands."""
+"""H29: run the grid-0 dataset windows through the receding executor as an oracle policy and check the commands.
+H36: also rest-start windows (command i at t = 0.05 (i + 1)) and shifted grids (offline check only)."""
 
 import os
 
@@ -32,7 +33,7 @@ def load_demo(f, demo, grid=0):
         grid (int): Clock grid.
 
     Returns:
-        tuple: Windows dict (keys WINDOW_KEYS, leading axis W) and the extended fit dict.
+        tuple: Windows dict (keys WINDOW_KEYS, leading axis W) and the extended fit dict (with targets for rest-start fits).
     """
     w = f["windows"]
     sel = np.flatnonzero((w["demo"][:] == demo) & (w["grid"][:] == grid))
@@ -41,24 +42,26 @@ def load_demo(f, demo, grid=0):
     g = f[f"fits/demo_{demo}_g{grid}"]
     fit = {key: g[key][:] for key in ("q_pos", "q_rot", "H_pos", "H_rot", "h")}
     fit.update({key: g.attrs[key] for key in ("t0", "n_real")})
+    fit["targets"] = g["targets"][:] if "targets" in g else None
     return windows, fit
 
 
-def oracle_commands(windows, q0_pos, q0_rot):
-    """Execute the oracle chain: one window per knot, the whole last window, from the fit's start velocity.
+def oracle_commands(windows, q0_pos, q0_rot, rest_start=False):
+    """Execute the oracle chain: one window per knot, the whole last window, from the first window's start time and velocity.
 
     Args:
-        windows (dict): Windows of one fit, ordered by start knot 0, 1, ...
+        windows (dict): Windows of one fit, ordered by consecutive start knots.
         q0_pos (np.ndarray): Start position, shape (3,).
         q0_rot (np.ndarray): Start rotation, shape (3, 3).
+        rest_start (bool): Executor timing of rest-start fits.
 
     Returns:
         tuple: Actions (M, 7), the executor, and the obs_dt of each window call (W,).
     """
     n = len(windows["z"])
-    if not np.array_equal(windows["knot"], np.arange(n)):
-        raise ValueError("the windows do not start at every knot 0..W-1")
-    ex = Executor(q0_pos, q0_rot, v0=windows["v0"][0])
+    if not np.array_equal(windows["knot"], windows["knot"][0] + np.arange(n)):
+        raise ValueError("the windows do not start at consecutive knots")
+    ex = Executor(q0_pos, q0_rot, v0=windows["v0"][0], t0=windows["t_start"][0], rest_start=rest_start)
     idx, cmds, obs_dt = [], [], []
     for j in range(n):
         obs_dt.append(ex.obs_frames()[1])
@@ -66,32 +69,35 @@ def oracle_commands(windows, q0_pos, q0_rot):
         idx.append(i)
         cmds.append(c)
     idx = np.concatenate(idx)
-    if not np.array_equal(idx, np.arange(len(idx))):
+    if not np.array_equal(idx, idx[0] + np.arange(len(idx))):
         raise ValueError("the executor commands have gaps or repeats")
     return np.concatenate(cmds), ex, np.array(obs_dt)
 
 
-def direct_commands(fit, t_end, raw_gripper, samples_per_seg=4):
-    """Decode the extended fit at 20 Hz on [0, t_end], with the gripper sampled as in the windows.
+def direct_commands(fit, t_end, raw_gripper, samples_per_seg=4, t_from=0.0, shift=0):
+    """Decode the extended fit at 20 Hz on [t_from, t_end], with the gripper sampled as in the windows.
 
     Args:
-        fit (dict): Extended fit with q_pos, q_rot, H_pos, H_rot, h.
+        fit (dict): Extended fit with q_pos, q_rot, H_pos, H_rot, h, t0.
         t_end (float): Last time in s.
-        raw_gripper (np.ndarray): Recorded gripper commands, shape (N,).
+        raw_gripper (np.ndarray): Gripper commands, row i at t = 0.05 i, shape (N,).
         samples_per_seg (int): Gripper samples per segment.
+        t_from (float): First time in s.
+        shift (int): Grid times below this step are not commands (1 for rest-start fits).
 
     Returns:
         np.ndarray: Actions, shape (M, 7).
     """
     c = bezier.Controls(*(fit[key] for key in ("q_pos", "q_rot", "H_pos", "H_rot")))
     h = fit["h"]
-    t = CONTROL_DT * grid_steps(0.0, t_end, closed=True)
+    steps = grid_steps(t_from, t_end, closed=True)
+    t = CONTROL_DT * steps[steps >= shift] - fit["t0"]
     pos, rot = (np.asarray(a) for a in bezier.decode(c, h, t))
     # Gripper samples of each fit segment: the latest recorded command at u = i / S, past the end the last command.
-    tau = np.r_[0.0, np.cumsum(h)]
+    tau = fit["t0"] + np.r_[0.0, np.cumsum(h)]
     t_s = (tau[:-1, None] + np.arange(samples_per_seg) / samples_per_seg * h[:, None]).reshape(-1)
     g_s = raw_gripper[np.minimum(np.floor(t_s / CONTROL_DT + 1e-9).astype(int), len(raw_gripper) - 1)]
-    grip = g_s[np.searchsorted(t_s, t + 1e-9, side="right") - 1]
+    grip = g_s[np.searchsorted(t_s, t + fit["t0"] + 1e-9, side="right") - 1]
     return to_commands(pos, rot, np.where(grip > 0, 1.0, -1.0))
 
 
@@ -147,23 +153,31 @@ def command_errors(a, b):
     return dp, dr, int(np.sum(a[:, 6] != b[:, 6]))
 
 
-def offline_check(f, demos_file, demo):
+def offline_check(f, demos_file, demo, grid=0):
     """Run the oracle chain of one demo offline and compare it with the direct decode.
 
     Args:
         f (h5py.File): Window file.
         demos_file (h5py.File): q0-start action file.
         demo (int): Demo number.
+        grid (int): Clock grid.
 
     Returns:
         dict: Check values and the two command streams.
     """
-    windows, fit = load_demo(f, demo)
+    windows, fit = load_demo(f, demo, grid)
     actions = demos_file[f"data/demo_{demo}/actions"][:]
-    # The actual start pose; the grid-0 fit fixes q_0 to it (action 0 of the q0-start file).
-    q0_pos, q0_rot = actions[0, :3], Rotation.from_rotvec(actions[0, 3:6]).as_matrix()
-    oracle, ex, obs_dt = oracle_commands(windows, q0_pos, q0_rot)
-    direct = direct_commands(fit, ex.t, actions[:, 6])
+    rest = fit["targets"] is not None
+    if grid == 0:
+        # The actual start pose; the grid-0 fit fixes q_0 to it (action 0 of the q0-start file).
+        q0_pos, q0_rot = actions[0, :3], Rotation.from_rotvec(actions[0, 3:6]).as_matrix()
+    else:
+        # A shifted grid starts at its first kept window, an interior knot of the fit.
+        q0_pos, q0_rot = windows["q_pos"][0, 0], windows["q_rot"][0, 0]
+    oracle, ex, obs_dt = oracle_commands(windows, q0_pos, q0_rot, rest)
+    # Rest-start fits sample the gripper from their augmented commands (row i at t = 0.05 i).
+    gripper = fit["targets"][:, 6] if rest else actions[:, 6]
+    direct = direct_commands(fit, ex.t, gripper, t_from=windows["t_start"][0], shift=int(rest))
     dp, dr, dg = command_errors(oracle, direct)
     jumps = handover_jumps(ex)
     n_raw = len(actions)
@@ -174,7 +188,8 @@ def offline_check(f, demos_file, demo):
         "jump_lin": float(jumps[:, 0].max()), "jump_ang": float(jumps[:, 1].max()),
         "obs_dt_err": float(np.abs(obs_dt - windows["obs_dt"]).max()),
         "t_start_err": float(np.abs(np.array([e["t"] for e in ex.log]) - windows["t_start"]).max()),
-        "grip_vs_raw": int(np.sum(direct[:n_raw, 6] != actions[:, 6])),
+        # Rest start: direct row i is raw action i. Shifted grids start later, so the check is for grid 0 only (-1 otherwise).
+        "grip_vs_raw": int(np.sum(direct[:n_raw, 6] != actions[:, 6])) if grid == 0 else -1,
         "oracle": oracle, "direct": direct,
     }
 
@@ -296,6 +311,7 @@ def main():
     parser.add_argument("--demos-file", type=Path, default=ROOT / "low_dim_abs_q0start.hdf5")
     parser.add_argument("--source", type=Path, default=ROOT / "low_dim_v15.hdf5")
     parser.add_argument("--demos", nargs="+", type=int, default=[189, 82, 66, 16, 137])
+    parser.add_argument("--grids", nargs="+", type=int, default=[0], help="Clock grids of the offline check")
     parser.add_argument("--write-direct", type=Path, help="Write the direct extended-fit decodes for screen_replay.py")
     parser.add_argument("--replay", action="store_true", help="Run the oracle rollout and compare with the direct replays")
     parser.add_argument("--direct-json", type=Path, default=Path("docs/tool_hang/h29/direct_ext.json"))
@@ -309,8 +325,8 @@ def main():
     args = parser.parse_args()
 
     with h5py.File(args.windows, "r") as f, h5py.File(args.demos_file, "r") as d:
-        rows = [offline_check(f, d, demo) for demo in args.demos]
-        cols = ("demo", "windows", "steps", "raw_steps", "pos_err", "rot_err", "grip_diff", "jump_lin", "jump_ang",
+        rows = [{**offline_check(f, d, demo, grid), "grid": grid} for demo in args.demos for grid in args.grids]
+        cols = ("demo", "grid", "windows", "steps", "raw_steps", "pos_err", "rot_err", "grip_diff", "jump_lin", "jump_ang",
                 "obs_dt_err", "t_start_err", "grip_vs_raw")
         print(" ".join(f"{c:>11}" for c in cols))
         for r in rows:

@@ -16,6 +16,7 @@ import pickle
 import time
 from pathlib import Path
 
+import h5py
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -190,7 +191,10 @@ def main():
     if not args.resume:
         import secrets
 
-        cfg.update({"val_demos": val.tolist(), "n_train_windows": len(tr_idx), "n_val_windows": len(va_idx),
+        # Rest-start windows need the executor timing with command i at t = 0.05 (i + 1); older window files lack the key.
+        with h5py.File(cfg["windows"], "r") as f:
+            rest_start = bool(json.loads(f.attrs["settings"]).get("rest_start", False))
+        cfg.update({"rest_start": rest_start, "val_demos": val.tolist(), "n_train_windows": len(tr_idx), "n_val_windows": len(va_idx),
                     "wandb_id": secrets.token_hex(4)})
         (run_dir / "config.json").write_text(json.dumps(cfg, indent=1))
     print(f"validation demos {val.tolist()}; {len(tr_idx)} training and {len(va_idx)} validation windows", flush=True)

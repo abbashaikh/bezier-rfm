@@ -76,7 +76,7 @@ def pad_requests(requests, size):
     return requests + [requests[-1]] * (size - len(requests))
 
 
-def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=False, m=1):
+def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=False, m=1, rest_start=False):
     """Run one group of episodes in lockstep, one per environment.
 
     Args:
@@ -88,6 +88,7 @@ def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=
         max_steps (int): Step cap per episode, or None.
         stop_on_success (bool): End an episode at its first success.
         m (int): Segments executed per window.
+        rest_start (bool): Executor timing of rest-start fits (command i at t = 0.05 (i + 1)).
 
     Returns:
         list: Per episode: success, first success step, steps, calls, executed actions (S, 7), achieved grip-site poses
@@ -98,7 +99,7 @@ def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=
         conn.send(("reset", job["demo"]))
     for conn, job in zip(conns, jobs):
         obs, pos, rot = conn.recv()
-        eps.append({"job": job, "ex": Executor(pos, rot, job.get("v0"), m=m), "obs": [obs], "queue": [], "done": False,
+        eps.append({"job": job, "ex": Executor(pos, rot, job.get("v0"), m=m, rest_start=rest_start), "obs": [obs], "queue": [], "done": False,
                     "ended": False, "hold": 0, "actions": [], "first": None, "calls": 0, "pos": [], "rot": [], "phases": [], "call_steps": []})
     while not all(e["done"] for e in eps):
         # The simulator is paused here: the windows are planned before any environment steps again.
@@ -160,7 +161,7 @@ def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=
 
 
 def rollout(env_args, source, jobs, policy, n_envs=10, batch_size=16, hold=60, max_steps=None, stop_on_success=False,
-            m=1):
+            m=1, rest_start=False):
     """Run all episodes in groups of n_envs lockstep environments.
 
     Args:
@@ -174,6 +175,7 @@ def rollout(env_args, source, jobs, policy, n_envs=10, batch_size=16, hold=60, m
         max_steps (int): Step cap per episode, or None.
         stop_on_success (bool): End an episode at its first success.
         m (int): Segments executed per window.
+        rest_start (bool): Executor timing of rest-start fits (command i at t = 0.05 (i + 1)).
 
     Returns:
         list: One result dict per job, in job order.
@@ -192,7 +194,7 @@ def rollout(env_args, source, jobs, policy, n_envs=10, batch_size=16, hold=60, m
     try:
         for start in range(0, len(jobs), n):
             group = jobs[start:start + n]
-            results += run_group(conns[:len(group)], group, policy, batch_size, hold, max_steps, stop_on_success, m)
+            results += run_group(conns[:len(group)], group, policy, batch_size, hold, max_steps, stop_on_success, m, rest_start)
             print(f"Finished {len(results)} of {len(jobs)} episodes", flush=True)
     finally:
         for conn in conns:
