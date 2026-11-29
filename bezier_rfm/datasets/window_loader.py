@@ -68,17 +68,18 @@ def save_stats(path, stats, val):
     Path(path).write_text(json.dumps({"stats": d, "val_demos": [int(v) for v in val]}, indent=1))
 
 
-def load_stats(path):
+def load_stats(path, cls=spline.Stats):
     """Read scales and validation demos written by save_stats.
 
     Args:
         path (str): stats.json file.
+        cls (type): Stats NamedTuple to build, e.g. spline.Stats or two_stage.Stats.
 
     Returns:
-        tuple: spline.Stats (float32) and validation demo indices (np.ndarray).
+        tuple: Stats of type cls (float32) and validation demo indices (np.ndarray).
     """
     d = json.loads(Path(path).read_text())
-    stats = spline.Stats(**{k: jnp.asarray(v, jnp.float32) for k, v in d["stats"].items()})
+    stats = cls(**{k: jnp.asarray(v, jnp.float32) for k, v in d["stats"].items()})
     return stats, np.array(d["val_demos"])
 
 

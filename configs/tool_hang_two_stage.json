@@ -1,0 +1,15 @@
+{
+  "windows": "data/robomimic/datasets/tool_hang/ph/windows_K3_c2.5_g5_h36.hdf5",
+  "batch": 256,
+  "betas": [0.9, 0.95],
+  "weight_decay": 1e-3,
+  "ema_power": 0.75,
+  "ema_max": 0.9999,
+  "val_ratio": 0.02,
+  "split_seed": 42,
+  "seed": 0,
+  "bin_draws": 4096,
+  "wandb_project": "bezier-rfm",
+  "pose": {"steps": 1900000, "lr": 1e-4, "warmup": 1000, "dropout": 0.1, "block_steps": 1000, "n_evals": 100},
+  "timing": {"steps": 1900000, "lr": 1e-4, "warmup": 1000, "dropout": 0.1, "block_steps": 1000, "n_evals": 100}
+}
