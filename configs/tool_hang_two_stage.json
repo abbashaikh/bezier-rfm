@@ -11,5 +11,5 @@
   "bin_draws": 4096,
   "wandb_project": "bezier-rfm",
   "pose": {"steps": 1900000, "lr": 1e-4, "warmup": 1000, "dropout": 0.1, "block_steps": 1000, "n_evals": 100},
-  "timing": {"steps": 1900000, "lr": 1e-4, "warmup": 1000, "dropout": 0.1, "block_steps": 1000, "n_evals": 100}
+  "timing": {"steps": 1900000, "lr": 1e-4, "warmup": 1000, "dropout": 0.1, "pose_jitter": 0.05, "block_steps": 1000, "n_evals": 100}
 }

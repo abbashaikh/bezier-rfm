@@ -124,6 +124,8 @@ def main():
         ap.add_argument("--" + k.replace("_", "-"), type=int, help=f"stage {k} (overrides the config)")
     for k in ("lr", "dropout"):
         ap.add_argument("--" + k, type=float, help=f"stage {k} (overrides the config)")
+    ap.add_argument("--pose-jitter", type=float, help="timing pose noise std as a fraction of the Stats scales "
+                                                       "(overrides the config)")
     ap.add_argument("--resume", action="store_true", help="continue from <run>/resume.pkl with the saved config")
     ap.add_argument("--wandb", choices=["online", "offline", "disabled"], default="online")
     args = ap.parse_args()
@@ -142,7 +144,7 @@ def main():
         cfg["stage"] = args.stage
         if args.windows:
             cfg["windows"] = args.windows
-        for k in ("steps", "block_steps", "n_evals", "lr", "dropout"):
+        for k in ("steps", "block_steps", "n_evals", "lr", "dropout", "pose_jitter"):
             if getattr(args, k) is not None:
                 cfg[k] = getattr(args, k)
     n_blocks = cfg["steps"] // cfg["block_steps"]
@@ -185,6 +187,8 @@ def main():
     tr_dev = jnp.asarray(tr_idx)
     terms_names = ts.TERMS1 if args.stage == "pose" else ts.TERMS2
     weights = jnp.ones(len(ts.TERMS1)) if args.stage == "pose" else jnp.asarray(ts.WEIGHTS2)
+    # Older runs have no pose_jitter key; they trained without jitter.
+    jitter = cfg.get("pose_jitter", 0.0)
 
     def loss_fn(m, key):
         ki, k0, kt = jax.random.split(key, 3)
@@ -195,6 +199,9 @@ def main():
             x0 = ts.sample_prior(k0, c.q0_pos, c.q0_rot, stats)
             terms = ts.loss1(m, x0, x1, jax.random.uniform(kt, (cfg["batch"],)), c, stats).mean(0)
         else:
+            # Noisy poses stand in for Stage 1 samples; the probes keep the exact poses.
+            if jitter > 0:
+                x1 = ts.jitter_poses(k0, x1, jitter * stats.pos_scale, jitter * stats.rot_scale)
             terms = ts.loss2(m, x1, c, tg, stats).mean(0)
         return terms @ weights, terms
 

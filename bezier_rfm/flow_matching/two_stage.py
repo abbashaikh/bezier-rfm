@@ -193,6 +193,24 @@ def target_timing(w):
     return Timing(f(np.log(w["h"])), f(np.log(w["h"].sum(-1))), f((w["gripper"] + 1.0) / 2.0))
 
 
+def jitter_poses(key, x, pos_std, rot_std):
+    """Perturb poses with Gaussian world-frame translations and body-frame rotation vectors.
+
+    Args:
+        key (jax.Array): PRNG key.
+        x (PoseState): Poses, pos (n, 2K, 3) and rot (n, 2K, 3, 3).
+        pos_std (float): Translation std per axis in m.
+        rot_std (float): Rotation std per axis in rad.
+
+    Returns:
+        PoseState: Perturbed poses, rotations on SO(3).
+    """
+    kp, kr = jax.random.split(key)
+    dp = pos_std * jax.random.normal(kp, x.pos.shape)
+    dw = rot_std * jax.random.normal(kr, x.pos.shape)
+    return PoseState(*pose.exp(x.pos, x.rot, dp, dw))
+
+
 # ---- Stage 1: RFM on the poses
 
 def sample_prior(key, q0_pos, q0_rot, stats):
