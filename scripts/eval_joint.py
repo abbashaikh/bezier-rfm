@@ -125,13 +125,17 @@ def main():
     r = {"rollout/success_test": float(np.mean(test)) if test else float("nan"),
          "rollout/success_train": float(np.mean(train)) if train else float("nan"),
          "rollout/inference_ms_median": float(np.median(call_ms)),
+         "rollout/inference_ms_max": float(call_ms.max()),
          "rollout/gap_pos_mm_mean": float(np.mean([g[0].mean() for g in gaps])),
+         "rollout/gap_pos_mm_max": float(max(g[0].max() for g in gaps)),
          "rollout/gap_rot_deg_mean": float(np.mean([g[1].mean() for g in gaps])),
+         "rollout/gap_rot_deg_max": float(max(g[1].max() for g in gaps)),
          "rollout/steps_mean": float(np.mean([r["steps"] for r in results])),
          "rollout/calls_mean": float(np.mean([r["calls"] for r in results])),
          "rollout/wall_s": time.time() - t0,
          "episodes": [{"start": j["demo"], "kind": j["kind"], "success": r["success"], "first": r["first_success_step"],
-                       "steps": r["steps"]} for j, r in zip(jobs, results)]} | tag
+                       "steps": r["steps"], "gap_pos_mm_max": float(g[0].max()), "gap_rot_deg_max": float(g[1].max())}
+                      for j, r, g in zip(jobs, results, gaps)]} | tag | {"rest_start": cfg["rest_start"]}
     with open(out_file, "a") as f:
         f.write(json.dumps(r) + "\n")
     print(f"step {step} nfe {args.nfe}: success test {r['rollout/success_test']:.2f} train {r['rollout/success_train']:.2f} "
