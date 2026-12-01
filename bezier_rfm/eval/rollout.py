@@ -76,7 +76,8 @@ def pad_requests(requests, size):
     return requests + [requests[-1]] * (size - len(requests))
 
 
-def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=False, m=1, rest_start=False):
+def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=False, m=1, rest_start=False,
+              executor_cls=Executor):
     """Run one group of episodes in lockstep, one per environment.
 
     Args:
@@ -89,6 +90,7 @@ def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=
         stop_on_success (bool): End an episode at its first success.
         m (int): Segments executed per window.
         rest_start (bool): Executor timing of rest-start fits (command i at t = 0.05 (i + 1)).
+        executor_cls (type): Executor class; its optional extra_request() adds keys to each window request.
 
     Returns:
         list: Per episode: success, first success step, steps, calls, executed actions (S, 7), achieved grip-site poses
@@ -99,7 +101,7 @@ def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=
         conn.send(("reset", job["demo"]))
     for conn, job in zip(conns, jobs):
         obs, pos, rot = conn.recv()
-        eps.append({"job": job, "ex": Executor(pos, rot, job.get("v0"), m=m, rest_start=rest_start), "obs": [obs], "queue": [], "done": False,
+        eps.append({"job": job, "ex": executor_cls(pos, rot, job.get("v0"), m=m, rest_start=rest_start), "obs": [obs], "queue": [], "done": False,
                     "ended": False, "hold": 0, "actions": [], "first": None, "calls": 0, "pos": [], "rot": [], "phases": [], "call_steps": []})
     while not all(e["done"] for e in eps):
         # The simulator is paused here: the windows are planned before any environment steps again.
@@ -112,7 +114,8 @@ def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=
                 if frames[-1] >= len(e["obs"]):
                     raise RuntimeError("the start knot is ahead of the latest observation")
                 requests.append({"demo": e["job"]["demo"], "call": e["calls"], "obs": np.stack([e["obs"][i] for i in frames]),
-                                 "obs_dt": obs_dt, "q0_pos": e["ex"].q_pos, "q0_rot": e["ex"].q_rot, "v0": e["ex"].v})
+                                 "obs_dt": obs_dt, "q0_pos": e["ex"].q_pos, "q0_rot": e["ex"].q_rot, "v0": e["ex"].v,
+                                 **getattr(e["ex"], "extra_request", dict)()})
             windows = policy(pad_requests(requests, batch_size))[:len(part)]
             for e, w in zip(part, windows):
                 idx, cmds = e["ex"].step(w, last=bool(w.get("last", False)))
@@ -161,7 +164,7 @@ def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=
 
 
 def rollout(env_args, source, jobs, policy, n_envs=10, batch_size=16, hold=60, max_steps=None, stop_on_success=False,
-            m=1, rest_start=False):
+            m=1, rest_start=False, executor_cls=Executor):
     """Run all episodes in groups of n_envs lockstep environments.
 
     Args:
@@ -176,6 +179,7 @@ def rollout(env_args, source, jobs, policy, n_envs=10, batch_size=16, hold=60, m
         stop_on_success (bool): End an episode at its first success.
         m (int): Segments executed per window.
         rest_start (bool): Executor timing of rest-start fits (command i at t = 0.05 (i + 1)).
+        executor_cls (type): Executor class (see run_group).
 
     Returns:
         list: One result dict per job, in job order.
@@ -194,7 +198,8 @@ def rollout(env_args, source, jobs, policy, n_envs=10, batch_size=16, hold=60, m
     try:
         for start in range(0, len(jobs), n):
             group = jobs[start:start + n]
-            results += run_group(conns[:len(group)], group, policy, batch_size, hold, max_steps, stop_on_success, m, rest_start)
+            results += run_group(conns[:len(group)], group, policy, batch_size, hold, max_steps, stop_on_success, m, rest_start,
+                                 executor_cls)
             print(f"Finished {len(results)} of {len(jobs)} episodes", flush=True)
     finally:
         for conn in conns:

@@ -5,6 +5,9 @@ Run from the repo root:
 Two-stage policy (H39): --run is the Stage 1 run, --timing-run the Stage 2 run.
     uv run python scripts/failure_analysis.py --run checkpoints/h36_pose_full --step 1900000 \
         --timing-run checkpoints/h36_timing_full --out docs/tool_hang/h39/h36_full_1900000.npz
+Joint RFM policy (H41): --joint, --run is the joint run.
+    uv run python scripts/failure_analysis.py --joint --run checkpoints/h41_joint --step 1900000 \
+        --out docs/tool_hang/h41/h41_joint_1900000.npz
 """
 
 import argparse
@@ -21,7 +24,10 @@ from bezier_rfm.eval.rollout import rollout
 from bezier_rfm.flow_matching import two_stage as ts
 from bezier_rfm.models.transformer import SplineTransformer
 from bezier_rfm.models.two_stage import PoseRFM, TimingGripperNet
+from bezier_rfm.policy.executor import Executor
+from bezier_rfm.policy.joint_executor import JointExecutor
 from bezier_rfm.training import load_params
+import eval_joint as ej
 import eval_two_stage as ets
 from eval import ROOT, make_policy
 
@@ -66,15 +72,22 @@ def main():
     ap.add_argument("--out", type=Path, help="output npz (default: docs/tool_hang/h33/<run>_<step>.npz)")
     ap.add_argument("--timing-run", help="Stage 2 run directory; makes --run the Stage 1 run of a two-stage policy")
     ap.add_argument("--timing-step", type=int, help="Stage 2 checkpoint step (default: --step)")
-    ap.add_argument("--nfe", type=int, default=10, help="Stage 1 sampler steps (two-stage only)")
+    ap.add_argument("--nfe", type=int, default=10, help="sampler steps (two-stage Stage 1 and joint)")
     ap.add_argument("--q", type=float, default=0.5, help="duration quantile (two-stage only)")
+    ap.add_argument("--joint", action="store_true", help="--run is a joint RFM run (plan.md 12)")
     args = ap.parse_args()
     run_dir = Path(args.run)
     cfg = json.loads((run_dir / "config.json").read_text())
     with h5py.File(args.demos_file, "r") as d:
         env_args = d["data"].attrs["env_args"]
     rest_start = False
-    if args.timing_run is None:
+    executor_cls = Executor
+    if args.joint:
+        _, stats, model, _ = ej.load_policy_model(run_dir, args.step)
+        rest_start = cfg["rest_start"]
+        executor_cls = JointExecutor
+        policy, _ = ej.make_policy(model, stats, args.nfe, jax.random.PRNGKey(args.seed))
+    elif args.timing_run is None:
         stats, _ = wl.load_stats(run_dir / "stats.json")
         model = SplineTransformer(nnx.Rngs(params=0, dropout=0), dropout=cfg["dropout"])
         load_params(model, run_dir / f"ema_{args.step:07d}.pkl")
@@ -100,7 +113,8 @@ def main():
     jobs = [{"demo": args.test_seed + i, "kind": "test"} for i in range(args.n_test)]
     jobs += [{"demo": f"demo_{i}", "kind": "train"} for i in range(args.n_train)]
     results = rollout(env_args, str(args.source), jobs, policy, n_envs=args.n_envs, batch_size=args.n_envs,
-                      max_steps=args.max_steps, stop_on_success=True, m=args.m, rest_start=rest_start)
+                      max_steps=args.max_steps, stop_on_success=True, m=args.m, rest_start=rest_start,
+                      executor_cls=executor_cls)
     out = args.out or Path("docs/tool_hang/h33") / f"{run_dir.name}_{args.step}.npz"
     save_episodes(out, jobs, results, {**vars(args), "source": str(args.source), "demos_file": str(args.demos_file),
                                        "out": str(out), "phases": PHASES, "rest_start": rest_start})
