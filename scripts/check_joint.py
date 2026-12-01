@@ -22,7 +22,7 @@ K = jt.K
 
 
 def check_end_handle(path, w):
-    """Compare the window channel on its last segment with the fit channel, before and after the G_K rescale.
+    """Compare the window channel on its last segment with the fit channel (stored G_K rescaled for rho = 1).
 
     Args:
         path (str): Joint window file.
@@ -32,8 +32,7 @@ def check_end_handle(path, w):
         None: Nothing.
     """
     with h5py.File(path, "r") as f:
-        raw_end = f["windows"]["grip_G"][:, K]
-        gap_raw, gap_fixed = [], []
+        gap = []
         for stem, group in f["fits"].items():
             name, grid = stem.rsplit("_g", 1)
             sel = np.flatnonzero((w["demo"] == int(name.split("_")[1])) & (w["grid"] == int(grid)))
@@ -43,11 +42,9 @@ def check_end_handle(path, w):
                 j, h = w["knot"][i], w["h"][i]
                 t = h[:-1].sum() + np.linspace(0.0, h[-1], 7)
                 ref = gripper.decode(ctrl[:len(h_fit) + 1], ctrl[len(h_fit) + 1:], h_fit, tau[j] + t)
-                g, big_g = w["grip_g"][i], w["grip_G"][i]
-                gap_fixed.append(np.abs(gripper.decode(g, big_g, h, t) - ref).max())
-                gap_raw.append(np.abs(gripper.decode(g, np.r_[big_g[:K], raw_end[i]], h, t) - ref).max())
-    print(f"[G_K] segment-3 channel vs fit, max |diff|: stored {max(gap_raw):.3e}, rescaled {max(gap_fixed):.3e}")
-    assert max(gap_fixed) < 1e-9
+                gap.append(np.abs(gripper.decode(w["grip_g"][i], w["grip_G"][i], h, t) - ref).max())
+    print(f"[G_K] segment-3 channel vs fit, max |diff| {max(gap):.3e}")
+    assert max(gap) < 1e-9
 
 
 def check_executor(path, w):

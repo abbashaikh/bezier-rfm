@@ -149,6 +149,7 @@ def init_wandb(cfg, run_dir, mode):
 
     settings = wandb.Settings(mode="shared", x_primary=False, x_label="eval", x_update_finish_state=False) \
         if mode == "online" else wandb.Settings(mode=mode)
+    (run_dir / "eval").mkdir(exist_ok=True)
     run = wandb.init(project=cfg["wandb_project"], id=cfg["wandb_id"], resume="allow", dir=str(run_dir / "eval"),
                      settings=settings)
     run.define_metric("rollout/train_step")

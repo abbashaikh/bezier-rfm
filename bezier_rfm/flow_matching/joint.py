@@ -8,7 +8,6 @@ import jax.numpy as jnp
 import numpy as np
 
 from bezier_rfm.datasets import window_loader as wl
-from bezier_rfm.fitting.gripper import window_end_handle
 from bezier_rfm.flow_matching import two_stage as ts
 from bezier_rfm.manifolds import pose
 
@@ -78,7 +77,7 @@ class Stats(NamedTuple):
 
 
 def load_windows(path):
-    """Read the windows of a joint window file, with the last gripper handle rescaled for rho = 1 at the window end.
+    """Read the windows of a joint window file.
 
     Args:
         path (str): Window HDF5 file with windows/grip_g, grip_G, grip_v0 (scripts/add_gripper_channel.py).
@@ -89,16 +88,6 @@ def load_windows(path):
     w = wl.load_windows(path)
     with h5py.File(path, "r") as f:
         w.update({k: f["windows"][k][()] for k in GRIP_KEYS})
-        # add_gripper_channel.py stores the fit's forward handle at the window end; cut_windows rescales H_K there.
-        h_after = np.empty(len(w["demo"]))
-        for stem, group in f["fits"].items():
-            name, grid = stem.rsplit("_g", 1)
-            sel = np.flatnonzero((w["demo"] == int(name.split("_")[1])) & (w["grid"] == int(grid)))
-            h_fit = group["h"][:]
-            # After the last fit segment, cut_windows repeats its duration.
-            h_after[sel] = np.r_[h_fit, h_fit[-1]][w["knot"][sel] + K]
-    w["grip_G"] = w["grip_G"].copy()
-    w["grip_G"][:, K] = window_end_handle(w["grip_g"][:, K], w["grip_G"][:, K], w["h"][:, -1], h_after)
     return w
 
 

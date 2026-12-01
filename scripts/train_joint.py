@@ -27,8 +27,8 @@ from bezier_rfm.flow_matching import joint as jt
 from bezier_rfm.manifolds import pose
 from bezier_rfm.models.joint import JointRFM
 from bezier_rfm.training import decay_mask, make_block, save_checkpoint
-from train import load_resume, save_resume
-from train_two_stage import Probe, init_wandb
+from train import init_wandb, load_resume, save_resume
+from train_two_stage import Probe
 
 N_BIN = 10
 K = jt.K

@@ -5,7 +5,8 @@ Run from the repo root:
         --windows data/robomimic/datasets/tool_hang/ph/windows_K3_c2.5_g5_h36.hdf5 \
         --out data/robomimic/datasets/tool_hang/ph/windows_K3_c2.5_g5_joint.hdf5
 Each fit in fits/ gets a 1D cubic Bézier channel on its knot times (tanh-ramp target, G_0 = g_0 where the pose fit fixed
-H_0 = q_0). The windows are unchanged; new datasets: windows/grip_g (W, K + 1), windows/grip_G (W, K + 1),
+H_0 = q_0). The last handle of each window is rescaled for rho = 1 at the window end, as cut_windows does for H_K.
+The windows are unchanged; new datasets: windows/grip_g (W, K + 1), windows/grip_G (W, K + 1),
 windows/grip_v0 (W,), and fits/<stem>/grip_controls (2 (K_fit + 1),).
 """
 
@@ -17,6 +18,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from bezier_rfm.fitting.gripper import window_end_handle
 from fit_gripper import CONTROL_DT, design, ramp
 
 
@@ -105,6 +107,9 @@ def main():
             # The window durations must be the fit's durations from the window's start knot.
             assert np.allclose(h_fit[j[:, :-1]], h_win[sel]), stem
             grip_g[sel], grip_big_g[sel] = g[j], big_g[j]
+            # As cut_windows for H_K: rho = h_{j+K-1} / h_{j+K}, with the last fit duration repeated after the fit.
+            h_after = np.r_[h_fit, h_fit[-1]][j[:, -1]]
+            grip_big_g[sel, k] = window_end_handle(g[j[:, -1]], big_g[j[:, -1]], h_fit[j[:, -2]], h_after)
             # Thresholded channel at the window's gripper sample times (u = i / samples in each segment) vs the stored
             # latest-command samples; they can differ only inside the 50 ms step of a switch.
             tau = np.r_[0.0, np.cumsum(h_fit)]
