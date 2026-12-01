@@ -2,6 +2,9 @@
 
 Run from the repo root:
     uv run python scripts/failure_analysis.py --run checkpoints/h30 --step 1900000
+Two-stage policy (H39): --run is the Stage 1 run, --timing-run the Stage 2 run.
+    uv run python scripts/failure_analysis.py --run checkpoints/h36_pose_full --step 1900000 \
+        --timing-run checkpoints/h36_timing_full --out docs/tool_hang/h39/h36_full_1900000.npz
 """
 
 import argparse
@@ -15,8 +18,11 @@ from flax import nnx
 
 from bezier_rfm.datasets import window_loader as wl
 from bezier_rfm.eval.rollout import rollout
+from bezier_rfm.flow_matching import two_stage as ts
 from bezier_rfm.models.transformer import SplineTransformer
+from bezier_rfm.models.two_stage import PoseRFM, TimingGripperNet
 from bezier_rfm.training import load_params
+import eval_two_stage as ets
 from eval import ROOT, make_policy
 
 PHASES = ("frame grasped", "frame assembled", "tool grasped", "tool hung")
@@ -58,23 +64,46 @@ def main():
     ap.add_argument("--source", type=Path, default=ROOT / "low_dim_v15.hdf5", help="demos with the MuJoCo models")
     ap.add_argument("--demos-file", type=Path, default=ROOT / "low_dim_abs_q0start.hdf5", help="env_args source")
     ap.add_argument("--out", type=Path, help="output npz (default: docs/tool_hang/h33/<run>_<step>.npz)")
+    ap.add_argument("--timing-run", help="Stage 2 run directory; makes --run the Stage 1 run of a two-stage policy")
+    ap.add_argument("--timing-step", type=int, help="Stage 2 checkpoint step (default: --step)")
+    ap.add_argument("--nfe", type=int, default=10, help="Stage 1 sampler steps (two-stage only)")
+    ap.add_argument("--q", type=float, default=0.5, help="duration quantile (two-stage only)")
     args = ap.parse_args()
     run_dir = Path(args.run)
     cfg = json.loads((run_dir / "config.json").read_text())
-    stats, _ = wl.load_stats(run_dir / "stats.json")
     with h5py.File(args.demos_file, "r") as d:
         env_args = d["data"].attrs["env_args"]
-    model = SplineTransformer(nnx.Rngs(params=0, dropout=0), dropout=cfg["dropout"])
-    load_params(model, run_dir / f"ema_{args.step:07d}.pkl")
-    model.eval()
-    policy, _ = make_policy(model, stats, cfg["nfe"], jax.random.PRNGKey(args.seed))
+    rest_start = False
+    if args.timing_run is None:
+        stats, _ = wl.load_stats(run_dir / "stats.json")
+        model = SplineTransformer(nnx.Rngs(params=0, dropout=0), dropout=cfg["dropout"])
+        load_params(model, run_dir / f"ema_{args.step:07d}.pkl")
+        model.eval()
+        policy, _ = make_policy(model, stats, cfg["nfe"], jax.random.PRNGKey(args.seed))
+    else:
+        timing_dir = Path(args.timing_run)
+        timing_cfg = json.loads((timing_dir / "config.json").read_text())
+        if cfg["rest_start"] != timing_cfg["rest_start"]:
+            raise SystemExit("the two runs differ in rest_start")
+        # Stage 2 reads Stage 1 poses in the scales of its own training, so both runs must share them.
+        if (run_dir / "stats.json").read_text() != (timing_dir / "stats.json").read_text():
+            raise SystemExit("the two runs have different stats.json")
+        rest_start = cfg["rest_start"]
+        stats, _ = wl.load_stats(run_dir / "stats.json", cls=ts.Stats)
+        pose_model = PoseRFM(nnx.Rngs(params=0, dropout=0), dropout=cfg["dropout"])
+        timing_model = TimingGripperNet(nnx.Rngs(params=0, dropout=0), dropout=timing_cfg["dropout"])
+        load_params(pose_model, ets.checkpoint(run_dir, args.step)[1])
+        load_params(timing_model, ets.checkpoint(timing_dir, args.timing_step or args.step)[1])
+        pose_model.eval()
+        timing_model.eval()
+        policy, _ = ets.make_policy(pose_model, timing_model, stats, args.nfe, args.q, jax.random.PRNGKey(args.seed))
     jobs = [{"demo": args.test_seed + i, "kind": "test"} for i in range(args.n_test)]
     jobs += [{"demo": f"demo_{i}", "kind": "train"} for i in range(args.n_train)]
     results = rollout(env_args, str(args.source), jobs, policy, n_envs=args.n_envs, batch_size=args.n_envs,
-                      max_steps=args.max_steps, stop_on_success=True, m=args.m)
+                      max_steps=args.max_steps, stop_on_success=True, m=args.m, rest_start=rest_start)
     out = args.out or Path("docs/tool_hang/h33") / f"{run_dir.name}_{args.step}.npz"
     save_episodes(out, jobs, results, {**vars(args), "source": str(args.source), "demos_file": str(args.demos_file),
-                                       "out": str(out), "phases": PHASES})
+                                       "out": str(out), "phases": PHASES, "rest_start": rest_start})
     for kind in ("test", "train"):
         ph = [r["phases"].any(axis=0) for j, r in zip(jobs, results) if j["kind"] == kind]
         if ph:
