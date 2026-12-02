@@ -12,6 +12,7 @@ wheels/
 docs/*
 data/*
 checkpoints/*
+figures/*
 *.log
 
 AGENTS.md
