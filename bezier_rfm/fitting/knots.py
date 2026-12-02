@@ -86,13 +86,14 @@ def c1_residuals(y, knot_idx):
     return np.sum((spline(x) - y) ** 2, axis=1)
 
 
-def error_knots(y, k, h_min=0.15):
+def error_knots(y, k, h_min=0.15, allow_short=False):
     """Insert knots one at a time where the interval error sum is largest (FITPACK rule) until there are k segments.
 
     Args:
         y (np.ndarray): Data on the action grid, shape (N, d).
         k (int): Number of segments.
         h_min (float): Shortest segment, s.
+        allow_short (bool): Stop early instead of raising if every interval is shorter than 2 * h_min.
 
     Returns:
         np.ndarray: Segment durations h (s), shape (K,).
@@ -108,6 +109,8 @@ def error_knots(y, k, h_min=0.15):
         sums[np.diff(knots) < 2 * n_min] = -np.inf
         j = int(np.argmax(sums))
         if not np.isfinite(sums[j]):
+            if allow_short:
+                break
             raise ValueError("no interval can be split without breaking h_min")
         knots = np.insert(knots, j + 1, (knots[j] + knots[j + 1]) // 2)
     return CONTROL_DT * np.diff(knots)

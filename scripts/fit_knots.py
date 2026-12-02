@@ -43,7 +43,7 @@ def rule_h(actions, rule, c, h_min, lengths=None):
         np.ndarray: Segment durations h (s), shape (K,).
     """
     h = clock_h(speed_weight(actions, lengths=lengths), c, h_min)
-    return h if rule == "S" else error_knots(euclidean_proxy(actions), len(h), h_min)
+    return h if rule == "S" else error_knots(euclidean_proxy(actions), len(h), h_min, allow_short=True)
 
 
 def tail_actions(actions, c, h_min, lengths, k, grids):
@@ -196,16 +196,16 @@ def main():
     parser.add_argument("--grids", type=int, default=0, help="S only: fit on this many shifted grids, offsets i / grids")
     parser.add_argument("--out-dir", type=Path, help="With --grids: one file <demo>_g<i>.hdf5 per fit; existing files are skipped")
     parser.add_argument("--rest-start", type=Path, nargs="?", const=root / "low_dim_abs_q0start.hdf5",
-                        help="S only: fit --actions (the raw absolute file) from a rest start; the start pose is actions[0, :6] of this file")
+                        help="Fit --actions (the raw absolute file) from a rest start; the start pose is actions[0, :6] of this file")
     parser.add_argument("--brake-tail", action="store_true",
                         help="With --rest-start and --grids: append brake and hold actions before the fit (T2-pre)")
     parser.add_argument("--k", type=int, default=3, help="With --brake-tail: segments per window K")
     parser.add_argument("--lengths", type=float, nargs="+", default=None,
-                        help="S: lever lengths L (m), empty gripper then each held object, e.g. 0.01 0.165 0.10; default: linear speed only")
+                        help="S (and E's matched K): lever lengths L (m), empty gripper then each held object, e.g. 0.01 0.165 0.10; default: linear speed only")
     args = parser.parse_args()
+    if args.grids and args.rules != ["S"]:
+        parser.error("--grids needs --rules S")
     if args.rest_start is not None:
-        if args.rules != ["S"]:
-            parser.error("--rest-start needs --rules S")
         if args.actions.resolve() == args.rest_start.resolve():
             parser.error("--rest-start needs the raw absolute file as --actions, not the start-pose file")
     if args.brake_tail and (args.rest_start is None or not args.grids):
