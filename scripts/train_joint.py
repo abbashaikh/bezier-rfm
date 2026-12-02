@@ -1,7 +1,9 @@
 """Train the joint RFM policy (plan.md 12): one flow over poses, log-durations and the spline gripper channel.
+The config key "arch" picks H41 (JointRFM, default) or H45 (SegmentRFM, docs/h45_architecture.md).
 
 Run from the repo root:
     uv run python scripts/train_joint.py --run checkpoints/h41_joint
+    uv run python scripts/train_joint.py --config configs/tool_hang_h45.json --run checkpoints/h45
     uv run python scripts/train_joint.py --run checkpoints/h41_pilot --windows data/robomimic/datasets/tool_hang/ph/windows_K3_c2.50_g5_rest_pilot_joint.hdf5 \
         --steps 20000 --block-steps 500 --n-evals 20 --wandb disabled
     uv run python scripts/train_joint.py --run checkpoints/h41_joint --resume   # continue after a stop
@@ -23,9 +25,10 @@ from flax import nnx
 
 from bezier_rfm.datasets import window_loader as wl
 from bezier_rfm.fitting import gripper
+from bezier_rfm.flow_matching import h45
 from bezier_rfm.flow_matching import joint as jt
 from bezier_rfm.manifolds import pose
-from bezier_rfm.models.joint import JointRFM
+from bezier_rfm.models.joint import JointRFM, SegmentRFM
 from bezier_rfm.training import decay_mask, make_block, save_checkpoint
 from train import init_wandb, load_resume, save_resume
 from train_two_stage import Probe
@@ -34,33 +37,49 @@ N_BIN = 10
 K = jt.K
 
 
-@jax.jit
-def _terms(model, x1, cond, t, key, stats):
-    return jt.loss(model, jt.sample_prior(key, cond, stats), x1, t, cond, stats)
+def build(cfg, rngs):
+    """Pick the flow module and build the network of a run's architecture.
+
+    Args:
+        cfg (dict): Run config; "arch" is "h41" (default) or "h45".
+        rngs (nnx.Rngs): Keys with streams params and dropout.
+
+    Returns:
+        tuple: Flow module (joint or h45) and the network (JointRFM or SegmentRFM).
+    """
+    if cfg.get("arch", "h41") == "h45":
+        return h45, SegmentRFM(rngs, dropout=cfg["dropout"], causal=cfg["causal"])
+    return jt, JointRFM(rngs, dropout=cfg["dropout"])
 
 
-@partial(jax.jit, static_argnums=4)
-def _sample(model, cond, key, stats, nfe):
-    x = jt.sample(model, jt.sample_prior(key, cond, stats), cond, stats, nfe)
-    return x, jt.durations(x, stats)
+@partial(jax.jit, static_argnames="mod")
+def _terms(model, x1, cond, t, key, stats, mod):
+    return mod.loss(model, mod.sample_prior(key, cond, stats), x1, t, cond, stats)
 
 
-def sample_metrics(model, x1, cond, stats, key, nfe):
+@partial(jax.jit, static_argnames=("nfe", "mod"))
+def _sample(model, cond, key, stats, nfe, mod):
+    x = mod.sample(model, mod.sample_prior(key, cond, stats), cond, stats, nfe)
+    return mod.to_joint(x), mod.durations(x, stats)
+
+
+def sample_metrics(mod, model, x1, cond, stats, key, nfe):
     """Compare samples with the ground-truth windows: poses, durations, replan velocity and the 20 Hz gripper channel.
 
     Args:
+        mod (module): Flow module, joint or h45.
         model (nnx.Module): EMA model in eval mode.
-        x1 (jt.State): Ground-truth states.
-        cond (jt.Cond): Conditioning inputs.
-        stats (jt.Stats): Scales.
+        x1 (State): Ground-truth states of mod.
+        cond (Cond): Conditioning inputs of mod.
+        stats (Stats): Scales of mod.
         key (jax.Array): Prior key.
         nfe (int): Sampler steps.
 
     Returns:
         dict: Scalar metrics.
     """
-    xs, h = jax.device_get(_sample(model, cond, key, stats, nfe))
-    x1, cond = jax.device_get((x1, cond))
+    xs, h = jax.device_get(_sample(model, cond, key, stats, nfe, mod))
+    x1, cond = jax.device_get((jax.jit(mod.to_joint)(x1), cond))
     h_gt = np.exp(x1.y)
     dp = np.linalg.norm(xs.pos - x1.pos, axis=-1)
     ang = np.linalg.norm(np.asarray(pose.rot_log(np.swapaxes(x1.rot, -1, -2) @ xs.rot)), axis=-1)
@@ -87,13 +106,14 @@ def sample_metrics(model, x1, cond, stats, key, nfe):
             "sample/grip_acc_switch": float(np.mean(acc_switch)) if acc_switch else float("nan")}
 
 
-def offline_metrics(model, data, stats, probe, sample_rows, nfe):
+def offline_metrics(mod, model, data, stats, probe, sample_rows, nfe):
     """Compute the loss per term and per flow-time bin on a probe, and the sample metrics on fixed windows.
 
     Args:
+        mod (module): Flow module, joint or h45.
         model (nnx.Module): EMA model in eval mode.
-        data (tuple): Device targets (jt.State) and conditioning (jt.Cond) of all windows.
-        stats (jt.Stats): Scales.
+        data (tuple): Device targets (State) and conditioning (Cond) of all windows, of mod.
+        stats (Stats): Scales of mod.
         probe (Probe): Fixed windows and flow times.
         sample_rows (jnp.ndarray): Windows of the sample metrics, shape (n,).
         nfe (int): Sampler steps.
@@ -102,14 +122,14 @@ def offline_metrics(model, data, stats, probe, sample_rows, nfe):
         dict: Scalar metrics.
     """
     x1, cond = wl.take(data, probe.rows)
-    terms = np.asarray(_terms(model, x1, cond, probe.t, probe.key, stats))
+    terms = np.asarray(_terms(model, x1, cond, probe.t, probe.key, stats, mod))
     bins = np.minimum((np.asarray(probe.t) * N_BIN).astype(int), N_BIN - 1)
-    out = {f"loss/{n}": float(terms[:, j].mean()) for j, n in enumerate(jt.TERMS)}
+    out = {f"loss/{n}": float(terms[:, j].mean()) for j, n in enumerate(mod.TERMS)}
     out["loss/total"] = float(terms.sum(1).mean())
     for b in range(N_BIN):
         out[f"loss_bin{b}/total"] = float(terms[bins == b].sum(1).mean())
     x1, cond = wl.take(data, sample_rows)
-    return out | sample_metrics(model, x1, cond, stats, probe.key, nfe)
+    return out | sample_metrics(mod, model, x1, cond, stats, probe.key, nfe)
 
 
 def main():
@@ -143,20 +163,21 @@ def main():
         raise SystemExit("steps must be a multiple of n_evals * block_steps")
 
     # ---- data, split, scales
-    w = jt.load_windows(cfg["windows"])
+    mod, model = build(cfg, nnx.Rngs(params=cfg["seed"], dropout=cfg["seed"] + 1))
+    w = mod.load_windows(cfg["windows"])
     # val_demos returns positions; map them to demo ids (the pilot ids are not 0..n-1).
     demos = np.unique(w["demo"])
     val = demos[wl.val_demos(len(demos), cfg["val_ratio"], cfg["split_seed"])]
     tr_idx, va_idx = wl.split(w, val)
     if args.resume:
-        stats, saved_val = wl.load_stats(run_dir / "stats.json", cls=jt.Stats)
+        stats, saved_val = wl.load_stats(run_dir / "stats.json", cls=mod.Stats)
         if not np.array_equal(saved_val, val):
             raise SystemExit("the validation demos differ from stats.json")
     else:
         run_dir.mkdir(parents=True, exist_ok=True)
-        wl.save_stats(run_dir / "stats.json", jt.fit_stats({k: v[tr_idx] for k, v in w.items()}), val)
-        stats, _ = wl.load_stats(run_dir / "stats.json", cls=jt.Stats)
-    data = jax.device_put((jt.target_state(w), jt.make_cond(w, stats)))
+        wl.save_stats(run_dir / "stats.json", mod.fit_stats({k: v[tr_idx] for k, v in w.items()}), val)
+        stats, _ = wl.load_stats(run_dir / "stats.json", cls=mod.Stats)
+    data = jax.device_put((mod.target_state(w), mod.make_cond(w, stats)))
     probes = {"val": Probe(va_idx, cfg["bin_draws"], 1), "trainset": Probe(tr_idx, cfg["bin_draws"], 2)}
     sample_rows = {"val": probes["val"].rows[:cfg["sample_draws"]], "trainset": probes["trainset"].rows[:cfg["sample_draws"]]}
     if not args.resume:
@@ -169,17 +190,19 @@ def main():
     print(f"validation demos {val.tolist()}; {len(tr_idx)} training and {len(va_idx)} validation windows", flush=True)
 
     # ---- model, optimizer, loss
-    model = JointRFM(nnx.Rngs(params=cfg["seed"], dropout=cfg["seed"] + 1), dropout=cfg["dropout"])
-    ema_model = JointRFM(nnx.Rngs(params=0, dropout=0), dropout=cfg["dropout"])
+    _, ema_model = build(cfg, nnx.Rngs(params=0, dropout=0))
     ema_model.eval()
     tr_dev = jnp.asarray(tr_idx)
 
     def loss_fn(m, key):
-        ki, k0, kt = jax.random.split(key, 3)
+        ki, k0, kt, kj = jax.random.split(key, 4)
         # Batch indices are drawn inside the scan from the training windows on the device.
         idx = tr_dev[jax.random.randint(ki, (cfg["batch"],), 0, tr_dev.shape[0])]
         x1, c = wl.take(data, idx)
-        terms = jt.loss(m, jt.sample_prior(k0, c, stats), x1, jax.random.uniform(kt, (cfg["batch"],)), c, stats).mean(0)
+        if mod is h45:
+            # Jitter only the start token the network sees; prior, targets and validation stay exact.
+            c = h45.jitter_cond(kj, c, stats, cfg["jitter_pos"], cfg["jitter_rot"], cfg["jitter_vel"])
+        terms = mod.loss(m, mod.sample_prior(k0, c, stats), x1, jax.random.uniform(kt, (cfg["batch"],)), c, stats).mean(0)
         return terms.sum(), terms
 
     _, carry, run_block, schedule = make_block(
@@ -206,14 +229,14 @@ def main():
         t_last = time.time()
         rec = {"trainer/step": step, "train/loss": float(loss.mean()), "train/lr": float(schedule(step)),
                "train/step_time_ms": 1e3 * dt / cfg["block_steps"],
-               **{f"train/{n}": float(a) for n, a in zip(jt.TERMS, aux.mean(0))}}
+               **{f"train/{n}": float(a) for n, a in zip(mod.TERMS, aux.mean(0))}}
         line = (f"block {b} step {step} loss {rec['train/loss']:.4f} "
-                + " ".join(f"{n} {rec['train/' + n]:.4f}" for n in jt.TERMS)
+                + " ".join(f"{n} {rec['train/' + n]:.4f}" for n in mod.TERMS)
                 + f" lr {rec['train/lr']:.2e} {rec['train/step_time_ms']:.1f} ms/step")
         if (b + 1) % blocks_per_eval == 0:
             nnx.update(ema_model, carry[1])
             for name, probe in probes.items():
-                rec.update({f"{name}/{k}": v for k, v in offline_metrics(ema_model, data, stats, probe,
+                rec.update({f"{name}/{k}": v for k, v in offline_metrics(mod, ema_model, data, stats, probe,
                                                                          sample_rows[name], cfg["nfe"]).items()})
             save_checkpoint(run_dir, jax.device_get(carry[1]), name=f"ema_{step:07d}.pkl")
             save_resume(run_dir / "resume.pkl", carry, b + 1)

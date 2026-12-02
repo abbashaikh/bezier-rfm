@@ -262,6 +262,18 @@ def sample(model, x0, cond, stats, n_steps):
     return x1
 
 
+def to_joint(x):
+    """Return states unchanged (the H41 state is already the executor layout; see h45.to_joint).
+
+    Args:
+        x (State): States.
+
+    Returns:
+        State: The same states.
+    """
+    return x
+
+
 def durations(x, stats):
     """Return the segment durations of samples, with log h clipped to the training range.
 

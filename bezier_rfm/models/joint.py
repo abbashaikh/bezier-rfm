@@ -1,4 +1,4 @@
-"""Joint RFM network (plan.md 12, docs/h41_architecture.md): DP-T decoder over pose, gripper and duration tokens."""
+"""Joint RFM networks: H41 JointRFM (docs/h41_architecture.md) and H45 SegmentRFM (docs/h45_architecture.md)."""
 
 import jax
 import jax.numpy as jnp
@@ -99,3 +99,64 @@ class JointRFM(nnx.Module):
         poses_out = jnp.concatenate([self.knot_head(x[:, :k]), self.handle_head(x[:, k:2 * k])], 1)
         return (poses_out, self.dur_head(x[:, 4 * k:])[..., 0], self.g_head(x[:, 2 * k:3 * k])[..., 0],
                 self.big_g_head(x[:, 3 * k:4 * k])[..., 0])
+
+
+class SegmentRFM(nnx.Module):
+    """H45 velocity network: one token per segment, causal self-attention, FiLM on (t, y_k, dy_k), cross-attention to 4 memory tokens."""
+
+    def __init__(self, rngs, obs_dim=55, start_dim=19, seg_dim=19, out_dim=15, k=3, width=256, depth=8, heads=4,
+                 dropout=0.3, c_dim=64, causal=True):
+        """Build the layers.
+
+        Args:
+            rngs (nnx.Rngs): Keys with streams params and dropout.
+            obs_dim (int): Observation width per frame.
+            start_dim (int): Start-token width.
+            seg_dim (int): Segment-token input width.
+            out_dim (int): Segment-token output width.
+            k (int): Number of segments.
+            width (int): Token width.
+            depth (int): Number of decoder layers.
+            heads (int): Attention heads.
+            dropout (float): Dropout rate.
+            c_dim (int): FiLM condition width.
+            causal (bool): Segment k attends only to segments 1..k.
+        """
+        self.width, self.causal = width, causal
+        self.seg_in = _linear(seg_dim, width, rngs)
+        self.obs_in, self.start_in = _linear(obs_dim, width, rngs), _linear(start_dim, width, rngs)
+        self.pos_emb = nnx.Param(_INIT(rngs.params(), (k, width)))
+        self.cond_pos_emb = nnx.Param(_INIT(rngs.params(), (4, width)))
+        # DP-T condition encoder for n_cond_layers = 0: Linear, Mish, Linear.
+        self.cond1, self.cond2 = _linear(width, 4 * width, rngs), _linear(4 * width, width, rngs)
+        # FiLM condition of each segment from [posemb(t), y_k, dy_k], shared by all layers.
+        self.film1, self.film2 = _linear(width + 2, 128, rngs), _linear(128, c_dim, rngs)
+        self.layers = nnx.List([DecoderLayer(width, heads, dropout, rngs, c_dim=c_dim) for _ in range(depth)])
+        self.norm = nnx.LayerNorm(width, rngs=rngs)
+        self.seg_head = _linear(width, out_dim, rngs)
+
+    def __call__(self, seg, y, dy, obs, start, t):
+        """Predict the normalized flow velocity of every segment.
+
+        Args:
+            seg (jnp.ndarray): Segment features, shape (n, K, seg_dim).
+            y (jnp.ndarray): Normalized log-durations, shape (n, K).
+            dy (jnp.ndarray): Backward differences of y (dy_1 = 0), shape (n, K).
+            obs (jnp.ndarray): Normalized observations, shape (n, 2, obs_dim).
+            start (jnp.ndarray): Normalized start token, shape (n, start_dim).
+            t (jnp.ndarray): Flow times, shape (n,).
+
+        Returns:
+            jnp.ndarray: Normalized velocities, shape (n, K, out_dim).
+        """
+        n, k = y.shape
+        e_t = posemb_sincos(t, self.width)
+        mem = jnp.concatenate([e_t[:, None], self.obs_in(obs), self.start_in(start)[:, None]], 1)
+        mem = self.cond2(jax.nn.mish(self.cond1(mem + self.cond_pos_emb[...])))
+        c = jnp.concatenate([jnp.broadcast_to(e_t[:, None], (n, k, self.width)), y[..., None], dy[..., None]], -1)
+        c = self.film2(jax.nn.silu(self.film1(c)))
+        mask = nnx.make_causal_mask(jnp.ones((n, k))) if self.causal else None
+        x = self.seg_in(seg) + self.pos_emb[...]
+        for layer in self.layers:
+            x = layer(x, mem, c, mask)
+        return self.seg_head(self.norm(x))

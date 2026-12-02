@@ -19,31 +19,35 @@ from flax import nnx
 
 from bezier_rfm.datasets import window_loader as wl
 from bezier_rfm.eval.rollout import rollout
+from bezier_rfm.flow_matching import h45
 from bezier_rfm.flow_matching import joint as jt
-from bezier_rfm.models.joint import JointRFM
 from bezier_rfm.policy.joint_executor import JointExecutor
 from bezier_rfm.training import load_params
 from eval import ROOT, init_wandb, tracking_gap
 from eval_two_stage import checkpoint
+from train_joint import build
 
 
 def make_policy(model, stats, nfe, key):
     """Build the rollout policy: one joint sample per request, plus a log of inference times.
 
     Args:
-        model (nnx.Module): JointRFM in eval mode.
-        stats (jt.Stats): Scales from stats.json.
+        model (nnx.Module): JointRFM or SegmentRFM in eval mode.
+        stats (jt.Stats or h45.Stats): Scales from stats.json; their type picks the flow module.
         nfe (int): Sampler steps.
         key (jax.Array): PRNG key of the prior draws.
 
     Returns:
         tuple: policy(requests) -> list of window dicts, and the list of call times in s.
     """
+    mod = h45 if isinstance(stats, h45.Stats) else jt
+
     @jax.jit
     def run(model, obs, q0_pos, q0_rot, v0, g0, gv0, key):
-        cond = jt.make_cond_from(obs, q0_pos, q0_rot, v0, g0, gv0, stats)
-        x = jt.sample(model, jt.sample_prior(key, cond, stats), cond, stats, nfe)
-        return x, jt.durations(x, stats)
+        cond = mod.make_cond_from(obs, q0_pos, q0_rot, v0, g0, gv0, stats)
+        x = mod.sample(model, mod.sample_prior(key, cond, stats), cond, stats, nfe)
+        # Decode on the device; executor_window then reads the joint layout on the host.
+        return mod.to_joint(x), mod.durations(x, stats)
 
     times, calls = [], [0]
 
@@ -68,12 +72,12 @@ def load_policy_model(run_dir, step):
         step (int): Checkpoint step, or None for the latest.
 
     Returns:
-        tuple: Config (dict), stats (jt.Stats), model (JointRFM in eval mode) and the step (int).
+        tuple: Config (dict), stats (jt.Stats or h45.Stats), model (JointRFM or SegmentRFM in eval mode) and the step (int).
     """
     cfg = json.loads((run_dir / "config.json").read_text())
-    stats, _ = wl.load_stats(run_dir / "stats.json", cls=jt.Stats)
+    mod, model = build(cfg, nnx.Rngs(params=0, dropout=0))
+    stats, _ = wl.load_stats(run_dir / "stats.json", cls=mod.Stats)
     step, path = checkpoint(run_dir, step)
-    model = JointRFM(nnx.Rngs(params=0, dropout=0), dropout=cfg["dropout"])
     load_params(model, path)
     model.eval()
     return cfg, stats, model, step

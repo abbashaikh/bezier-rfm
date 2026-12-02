@@ -17,7 +17,7 @@ def _linear(a, b, rngs):
 class DecoderLayer(nnx.Module):
     """Pre-norm layer: self-attention, cross-attention to memory, feed-forward; dropout on each branch."""
 
-    def __init__(self, width, heads, dropout, rngs):
+    def __init__(self, width, heads, dropout, rngs, c_dim=None):
         """Build the layer.
 
         Args:
@@ -25,29 +25,41 @@ class DecoderLayer(nnx.Module):
             heads (int): Attention heads.
             dropout (float): Dropout rate of attention weights and residual branches.
             rngs (nnx.Rngs): Parameter and dropout keys.
+            c_dim (int): Width of the per-token FiLM condition; None for plain DP-T layers.
         """
         mha = lambda: nnx.MultiHeadAttention(heads, width, dropout_rate=dropout, kernel_init=_INIT, decode=False,
                                              rngs=rngs)
         self.self_attn, self.cross_attn = mha(), mha()
-        self.norms = nnx.List([nnx.LayerNorm(width, rngs=rngs) for _ in range(3)])
+        # With FiLM, the norms have no affine part: (1 + gamma) and beta take its place.
+        affine = c_dim is None
+        self.norms = nnx.List([nnx.LayerNorm(width, use_scale=affine, use_bias=affine, rngs=rngs) for _ in range(3)])
         self.ff1, self.ff2 = _linear(width, 4 * width, rngs), _linear(4 * width, width, rngs)
         self.drops = nnx.List([nnx.Dropout(dropout, rngs=rngs) for _ in range(4)])
+        if c_dim is not None:
+            # Zero init: gamma = beta = 0, so the layer starts as the DP-T layer.
+            self.film = nnx.Linear(c_dim, 6 * width, kernel_init=nnx.initializers.zeros, rngs=rngs)
 
-    def __call__(self, x, mem):
+    def __call__(self, x, mem, c=None, mask=None):
         """Apply the layer.
 
         Args:
             x (jnp.ndarray): Action tokens, shape (n, L, width).
             mem (jnp.ndarray): Conditioning tokens, shape (n, M, width).
+            c (jnp.ndarray): Per-token FiLM condition, shape (n, L, c_dim); None without FiLM.
+            mask (jnp.ndarray): Self-attention mask, shape (n, 1, L, L); None attends in both directions.
 
         Returns:
             jnp.ndarray: Action tokens, shape (n, L, width).
         """
-        # No mask: action tokens attend to one another in both directions.
-        h = self.norms[0](x)
-        x = x + self.drops[0](self.self_attn(h, h, h))
-        x = x + self.drops[1](self.cross_attn(self.norms[1](x), mem, mem))
-        h = self.drops[2](nnx.gelu(self.ff1(self.norms[2](x))))
+        if c is None:
+            norm = lambda i, a: self.norms[i](a)
+        else:
+            mod = jnp.split(self.film(c), 6, -1)
+            norm = lambda i, a: (1.0 + mod[2 * i]) * self.norms[i](a) + mod[2 * i + 1]
+        h = norm(0, x)
+        x = x + self.drops[0](self.self_attn(h, h, h, mask=mask))
+        x = x + self.drops[1](self.cross_attn(norm(1, x), mem, mem))
+        h = self.drops[2](nnx.gelu(self.ff1(norm(2, x))))
         return x + self.drops[3](self.ff2(h))
 
 
