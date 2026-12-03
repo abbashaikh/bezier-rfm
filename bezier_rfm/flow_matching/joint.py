@@ -13,6 +13,7 @@ from bezier_rfm.manifolds import pose
 
 K = ts.K
 TERMS = ("pos", "rot", "dur", "grip")
+LOSS_WEIGHTS = np.ones(len(TERMS), dtype=np.float32)
 GRIP_KEYS = ("grip_g", "grip_G", "grip_v0")
 
 

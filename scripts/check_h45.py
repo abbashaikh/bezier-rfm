@@ -265,7 +265,7 @@ def check_model(w, stats, causal):
     x0, t = h45.sample_prior(key, cond, stats), jax.random.uniform(key, (64,))
     model.train()
     terms = h45.loss(model, x0, x1, t, cond, stats)
-    grads = nnx.grad(lambda m: h45.loss(m, x0, x1, t, cond, stats).sum(1).mean())(model)
+    grads = nnx.grad(lambda m: (h45.loss(m, x0, x1, t, cond, stats) * h45.LOSS_WEIGHTS).sum(1).mean())(model)
     finite = all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree.leaves(grads)) and bool(jnp.all(jnp.isfinite(terms)))
     # FiLM starts at zero; its kernel must still get a gradient so it can learn.
     film_grad = float(jnp.abs(grads.layers[0].film.kernel[...]).max())
@@ -348,7 +348,7 @@ def overfit(args, w, tr, stats):
         k0, kt, kj = jax.random.split(key, 3)
         c = h45.jitter_cond(kj, cond_b, stats, JITTER["pos"], JITTER["rot"], JITTER["vel"])
         terms = h45.loss(m, h45.sample_prior(k0, c, stats), x1_b, jax.random.uniform(kt, rep.shape), c, stats).mean(0)
-        return terms.sum(), terms
+        return jnp.sum(terms * h45.LOSS_WEIGHTS), terms
 
     model = SegmentRFM(nnx.Rngs(params=args.seed, dropout=args.seed + 1), dropout=0.0)
     t0 = time.time()

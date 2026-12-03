@@ -14,6 +14,8 @@ from bezier_rfm.manifolds import pose
 
 K = jt.K
 TERMS = ("q_pos", "q_rot", "h_pos", "h_rot", "dur", "grip")
+# H30 category shares (sum = 5): pose 2 (0.5 each for q/h pos/rot), timing 2, gripper 1.
+LOSS_WEIGHTS = np.array([0.5, 0.5, 0.5, 0.5, 2.0, 1.0], dtype=np.float32)
 EEF_POS = slice(44, 47)  # robot0_eef_pos in an observation (windows.OBS_KEYS)
 # R_eef^T R_grip = R_z(-90 deg): grip-site rotation from the observed robot0_eef quaternion.
 R_OFF = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])

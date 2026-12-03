@@ -123,11 +123,12 @@ def offline_metrics(mod, model, data, stats, probe, sample_rows, nfe):
     """
     x1, cond = wl.take(data, probe.rows)
     terms = np.asarray(_terms(model, x1, cond, probe.t, probe.key, stats, mod))
+    weights = np.asarray(mod.LOSS_WEIGHTS)
     bins = np.minimum((np.asarray(probe.t) * N_BIN).astype(int), N_BIN - 1)
     out = {f"loss/{n}": float(terms[:, j].mean()) for j, n in enumerate(mod.TERMS)}
-    out["loss/total"] = float(terms.sum(1).mean())
+    out["loss/total"] = float((terms * weights).sum(1).mean())
     for b in range(N_BIN):
-        out[f"loss_bin{b}/total"] = float(terms[bins == b].sum(1).mean())
+        out[f"loss_bin{b}/total"] = float((terms[bins == b] * weights).sum(1).mean())
     x1, cond = wl.take(data, sample_rows)
     return out | sample_metrics(mod, model, x1, cond, stats, probe.key, nfe)
 
@@ -139,8 +140,8 @@ def main():
     ap.add_argument("--windows", help="joint window file (overrides the config)")
     for k in ("steps", "block_steps", "n_evals"):
         ap.add_argument("--" + k.replace("_", "-"), type=int, help=f"{k} (overrides the config)")
-    for k in ("lr", "dropout"):
-        ap.add_argument("--" + k, type=float, help=f"{k} (overrides the config)")
+    for k in ("lr", "weight_decay", "dropout"):
+        ap.add_argument("--" + k.replace("_", "-"), type=float, help=f"{k} (overrides the config)")
     ap.add_argument("--resume", action="store_true", help="continue from <run>/resume.pkl with the saved config")
     ap.add_argument("--wandb", choices=["online", "offline", "disabled"], default="online")
     args = ap.parse_args()
@@ -154,7 +155,7 @@ def main():
         cfg = json.loads(Path(args.config).read_text())
         if args.windows:
             cfg["windows"] = args.windows
-        for k in ("steps", "block_steps", "n_evals", "lr", "dropout"):
+        for k in ("steps", "block_steps", "n_evals", "lr", "weight_decay", "dropout"):
             if getattr(args, k) is not None:
                 cfg[k] = getattr(args, k)
     n_blocks = cfg["steps"] // cfg["block_steps"]
@@ -203,7 +204,7 @@ def main():
             # Jitter only the start token the network sees; prior, targets and validation stay exact.
             c = h45.jitter_cond(kj, c, stats, cfg["jitter_pos"], cfg["jitter_rot"], cfg["jitter_vel"])
         terms = mod.loss(m, mod.sample_prior(k0, c, stats), x1, jax.random.uniform(kt, (cfg["batch"],)), c, stats).mean(0)
-        return terms.sum(), terms
+        return jnp.sum(terms * mod.LOSS_WEIGHTS), terms
 
     _, carry, run_block, schedule = make_block(
         model, loss_fn, cfg["steps"], cfg["lr"], cfg["warmup"], tuple(cfg["betas"]), cfg["weight_decay"],
