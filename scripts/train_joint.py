@@ -48,7 +48,7 @@ def build(cfg, rngs):
         tuple: Flow module (joint or h45) and the network (JointRFM or SegmentRFM).
     """
     if cfg.get("arch", "h41") == "h45":
-        return h45, SegmentRFM(rngs, dropout=cfg["dropout"], causal=cfg["causal"])
+        return h45, SegmentRFM(rngs, depth=cfg.get("depth", 8), dropout=cfg["dropout"], causal=cfg["causal"])
     return jt, JointRFM(rngs, dropout=cfg["dropout"])
 
 
@@ -138,7 +138,7 @@ def main():
     ap.add_argument("--config", default="configs/tool_hang_joint.json")
     ap.add_argument("--run", required=True, help="run directory, e.g. checkpoints/h41_joint")
     ap.add_argument("--windows", help="joint window file (overrides the config)")
-    for k in ("steps", "block_steps", "n_evals"):
+    for k in ("steps", "block_steps", "n_evals", "depth"):
         ap.add_argument("--" + k.replace("_", "-"), type=int, help=f"{k} (overrides the config)")
     for k in ("lr", "weight_decay", "dropout"):
         ap.add_argument("--" + k.replace("_", "-"), type=float, help=f"{k} (overrides the config)")
@@ -155,7 +155,7 @@ def main():
         cfg = json.loads(Path(args.config).read_text())
         if args.windows:
             cfg["windows"] = args.windows
-        for k in ("steps", "block_steps", "n_evals", "lr", "weight_decay", "dropout"):
+        for k in ("steps", "block_steps", "n_evals", "depth", "lr", "weight_decay", "dropout"):
             if getattr(args, k) is not None:
                 cfg[k] = getattr(args, k)
     n_blocks = cfg["steps"] // cfg["block_steps"]
