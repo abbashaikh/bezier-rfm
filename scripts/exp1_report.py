@@ -1,4 +1,4 @@
-"""Analyze same-machine Experiment 1 screening results (raw, S-fit, E-fit, BSP-10D, BSP-9D) and generate plots."""
+"""Analyze same-machine Experiment 1 screening results (raw, S-fit, E-fit, BSP-10D, BSP-9D, LieSpline) and generate plots."""
 
 import argparse
 import json
@@ -124,6 +124,29 @@ def inspect_fit(actions_path):
                 "clamp_pct": None,
                 "knot_h": knot_h,
             }
+        if "liespline" in data.attrs:
+            meta = json.loads(data.attrs["liespline"])
+            stride = int(meta["stride"])
+            family = f"LieSpline-{meta['variant']}"
+            label = f"{family} S={stride}"
+            seg_rates, pt_rates, tot_rates, knot_h = [], [], [], {}
+            for name in demos:
+                diag = json.loads(data[name]["liespline"].attrs["diagnostics"])
+                seg_rates.append(diag["seg_per_s"])
+                pt_rates.append(diag["pose_time_scalars_per_s"])
+                tot_rates.append(diag["total_ctrl_scalars_per_s"])
+                # Uniform knots: every segment spans S control steps.
+                knot_h[name] = np.full(diag["k_seg"], CONTROL_DT * stride)
+            return {
+                "family": family,
+                "label": label,
+                "param": float(stride),
+                "seg_per_s": float(np.median(seg_rates)),
+                "pose_t_scal_s": float(np.median(pt_rates)),
+                "tot_scal_s": float(np.median(tot_rates)),
+                "clamp_pct": None,
+                "knot_h": knot_h,
+            }
         return {
             "family": "raw",
             "label": "raw (20 Hz)",
@@ -233,6 +256,8 @@ def plot_pareto(entries, raw_entry, out_path):
         "E-fit": ("#d62728", "s--", 2.0),
         "BSP-10D": ("#ff7f0e", "^-", 2.0),
         "BSP-9D": ("#9467bd", "D-", 2.0),
+        "LieSpline-unw": ("#2ca02c", "v-", 2.0),
+        "LieSpline-wt": ("#8c564b", "P--", 2.0),
     }
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.2), sharey="row")
     for row, (metric, title_m) in enumerate([("success_with_hold", "60-hold replay success (%)"), ("success_in_actions", "0-hold replay success (%)")]):
@@ -350,7 +375,7 @@ def pick_matched_entries(entries):
         entries (list): Analyzed method dicts (excluding raw).
 
     Returns:
-        list: Up to one entry per family, ordered S-fit, E-fit, BSP-9D, BSP-10D.
+        list: Up to one entry per family, ordered S-fit, E-fit, BSP-9D, BSP-10D, LieSpline-unw, LieSpline-wt.
     """
     s_entries = [e for e in entries if e["fit"]["family"] == "S-fit"]
     target_scal = 45.6
@@ -359,7 +384,7 @@ def pick_matched_entries(entries):
             target_scal = e["fit"]["pose_t_scal_s"]
             break
     chosen = []
-    for fam in ("S-fit", "E-fit", "BSP-9D", "BSP-10D"):
+    for fam in ("S-fit", "E-fit", "BSP-9D", "BSP-10D", "LieSpline-unw", "LieSpline-wt"):
         cands = [e for e in entries if e["fit"]["family"] == fam]
         if cands:
             best = min(cands, key=lambda e: abs(e["fit"]["pose_t_scal_s"] - target_scal))
@@ -418,7 +443,7 @@ def main():
         for e in entries:
             e["vs_s"] = paired_stats(ref_s["runs"], e["runs"])
 
-    fam_order = {"S-fit": 0, "E-fit": 1, "BSP-9D": 2, "BSP-10D": 3}
+    fam_order = {"S-fit": 0, "E-fit": 1, "BSP-9D": 2, "BSP-10D": 3, "LieSpline-unw": 4, "LieSpline-wt": 5}
     entries.sort(key=lambda e: (fam_order.get(e["fit"]["family"], 9), e["fit"]["pose_t_scal_s"]))
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
