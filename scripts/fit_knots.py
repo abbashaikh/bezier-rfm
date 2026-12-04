@@ -72,18 +72,48 @@ def tail_actions(actions, c, h_min, lengths, k, grids):
         n_hold += 3
 
 
+def inter_sample(ctrl, h, t, p, r):
+    """Measure the decoded curve between 20 Hz commands: midpoint deviation and 40 Hz acceleration.
+
+    Args:
+        ctrl (Controls): Fitted controls.
+        h (np.ndarray): Segment durations in s, shape (K,).
+        t (np.ndarray): Command times relative to knot 0, spaced CONTROL_DT, shape (M,).
+        p (np.ndarray): Commanded positions, shape (M, 3).
+        r (np.ndarray): Commanded rotations, shape (M, 3, 3).
+
+    Returns:
+        dict: Max and p95 midpoint deviation (m, rad) and 40 Hz acceleration (m/s^2, rad/s^2).
+    """
+    dt = CONTROL_DT / 2
+    # 40 Hz grid: even rows are the command times, odd rows the half-steps between them.
+    p_hat, r_hat = (np.asarray(a) for a in decode(ctrl, h, t[0] + dt * np.arange(2 * len(t) - 1)))
+    mid_p = 0.5 * (p[:-1] + p[1:])
+    mid_r = Rotation.from_matrix(r[:-1]) * Rotation.from_rotvec(0.5 * Rotation.from_matrix(np.swapaxes(r[:-1], 1, 2) @ r[1:]).as_rotvec())
+    mid_pos = np.linalg.norm(p_hat[1::2] - mid_p, axis=1)
+    mid_rot = (Rotation.from_matrix(r_hat[1::2]).inv() * mid_r).magnitude()
+    acc_lin = np.linalg.norm(np.diff(p_hat, 2, axis=0), axis=1) / dt**2
+    legs = Rotation.from_matrix(np.swapaxes(r_hat[:-1], 1, 2) @ r_hat[1:]).as_rotvec()
+    acc_ang = np.linalg.norm(np.diff(legs, axis=0), axis=1) / dt**2
+    out = {}
+    for key, x in (("mid_pos_m", mid_pos), ("mid_rot_rad", mid_rot), ("acc_lin_mps2", acc_lin), ("acc_ang_radps2", acc_ang)):
+        out[f"{key}_max"], out[f"{key}_p95"] = float(np.max(x)), float(np.percentile(x, 95))
+    return out
+
+
 def fit_job(job):
     """Fit one demo with one rule (or one S grid) and decode it on the covered actions.
 
     Args:
         job (tuple): Actions path, demo name, rule, c, h_min, grid offset in ticks (None for the H26 rules),
             start-pose path (None, or the rest-start file whose actions[0, :6] is the grip-site pose at state 0),
-            lever lengths of S (None for linear speed only), tail (None, or (K, number of grids) for the brake-and-hold tail).
+            lever lengths of S (None for linear speed only), tail (None, or (K, number of grids) for the brake-and-hold tail),
+            reg_weight of fit.
 
     Returns:
         tuple: Demo name, rule, h (K,), controls, decoded actions (M, 7), diagnostics dict, tail dict (None without tail).
     """
-    path, name, rule, c, h_min, offset, start_path, lengths, tail = job
+    path, name, rule, c, h_min, offset, start_path, lengths, tail, reg_weight = job
     with h5py.File(path, "r") as f:
         actions = f[f"data/{name}/actions"][:]
     rest = start_path is not None
@@ -111,7 +141,7 @@ def fit_job(job):
     first = int(np.floor(t0 / CONTROL_DT + 1e-9)) + 1
     # With rest, H_0 = q_0 on the unshifted grid, so the fitted spline starts with zero velocity; shifted grids keep H_0 free.
     fix_h0 = bool(rest and t0 == 0)
-    ctrl, diag = fit(c0, h, t[first:-1] - t0, p[first:-1], r[first:-1], n - first + 1, fix_h0=fix_h0)
+    ctrl, diag = fit(c0, h, t[first:-1] - t0, p[first:-1], r[first:-1], n - first + 1, fix_h0=fix_h0, reg_weight=reg_weight)
     # Decoded on the covered commands, first .. N-1 (for grid offset 0, first = 1 and action 0 is q_0).
     # With rest, row 0 is eef[0] and is not a command, so the N original actions are rows 1 .. N.
     # With a tail, only the raw rows are decoded, so a replay sends the same commands as without it.
@@ -129,6 +159,8 @@ def fit_job(job):
         "first_action": covered.start,
         "rest_start": rest,
         "fix_h0": fix_h0,
+        "reg_weight": reg_weight,
+        **inter_sample(ctrl, h, t[covered] - t0, p[covered], r[covered]),
     })
     if tail is not None:
         # Fit error on the brake and hold rows inside the fit range (the last row is the fixed end knot).
@@ -164,7 +196,7 @@ def grid_job(job):
         g.create_dataset("actions", data=decoded)
         g.attrs.update({"demo": name, "offset": fit_args[5], "c": fit_args[3], "h_min": fit_args[4], "lengths": json.dumps(fit_args[7]),
                         "t0": diag["t0"], "first_action": diag["first_action"], "fix_h0": diag["fix_h0"],
-                        "rest_start": diag["rest_start"], "diagnostics": json.dumps(diag)})
+                        "rest_start": diag["rest_start"], "reg_weight": fit_args[9], "diagnostics": json.dumps(diag)})
         if tail_info is not None:
             g.create_dataset("targets", data=tail_info["targets"])
             g.attrs.update({"n_real": tail_info["n_real"], "t_end_real": tail_info["t_end_real"], "t_b": tail_info["t_b"],
@@ -202,6 +234,7 @@ def main():
     parser.add_argument("--k", type=int, default=3, help="With --brake-tail: segments per window K")
     parser.add_argument("--lengths", type=float, nargs="+", default=None,
                         help="S (and E's matched K): lever lengths L (m), empty gripper then each held object, e.g. 0.01 0.165 0.10; default: linear speed only")
+    parser.add_argument("--reg-weight", type=float, default=0.0, help="Weight of the endpoint-acceleration penalty of the fit")
     args = parser.parse_args()
     if args.grids and args.rules != ["S"]:
         parser.error("--grids needs --rules S")
@@ -220,7 +253,7 @@ def main():
             parser.error("--grids needs --out-dir")
         args.out_dir.mkdir(parents=True, exist_ok=True)
         tail = (args.k, args.grids) if args.brake_tail else None
-        jobs = [(args.out_dir / f"{name}_g{i}.hdf5", str(args.actions), name, "S", args.c, args.h_min, i / args.grids, start, args.lengths, tail)
+        jobs = [(args.out_dir / f"{name}_g{i}.hdf5", str(args.actions), name, "S", args.c, args.h_min, i / args.grids, start, args.lengths, tail, args.reg_weight)
                 for name in args.demos for i in range(args.grids)]
         total = len(jobs)
         jobs = [job for job in jobs if not job[0].exists()]
@@ -237,7 +270,7 @@ def main():
         if out.exists():
             raise FileExistsError(f"{out} exists. Delete it first to write it again")
 
-    jobs = [(str(args.actions), name, rule, args.c, args.h_min, None, start, args.lengths, None) for rule in args.rules for name in args.demos]
+    jobs = [(str(args.actions), name, rule, args.c, args.h_min, None, start, args.lengths, None, args.reg_weight) for rule in args.rules for name in args.demos]
     order = {name: i for i, name in enumerate(args.demos)}
     print(f"{len(jobs)} fits to run", flush=True)
     t_all = time.perf_counter()
@@ -260,7 +293,7 @@ def main():
             data = g.create_group("data")
             data.attrs["env_args"] = env_args
             data.attrs["bezier"] = json.dumps({"rule": rule, "c": args.c, "h_min": args.h_min, "rest_start": start,
-                                              "lengths": args.lengths})
+                                              "lengths": args.lengths, "reg_weight": args.reg_weight})
             for name, r, h, ctrl, decoded, diag, _ in results:
                 if r != rule:
                     continue

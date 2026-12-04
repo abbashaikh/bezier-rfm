@@ -120,7 +120,7 @@ def plot_budget(s_rows, bsp_rows, out_path):
     ax.plot(cs, clamps, "o-", color="#1f77b4", linewidth=2, label="h_min clamp (%)")
     ax.axhline(10.0, color="#d62728", linestyle="--", linewidth=1.3, label="10% clamp cap")
     ax.set_xlabel("Clock constant c")
-    ax.set_ylabel("Segments clamped at h_min = 0.15 s (%)", color="#1f77b4")
+    ax.set_ylabel(f"Segments clamped at h_min = {s_rows[0]['h_min']:g} s (%)", color="#1f77b4")
     ax.tick_params(axis="y", labelcolor="#1f77b4")
     ax.invert_xaxis()
     ax.grid(True, alpha=0.3)
@@ -193,7 +193,7 @@ def main():
     s_rows = s_fit_budget(args.actions, args.start, args.c, args.h_min, tuple(args.lengths))
     bsp_rows = bsp_budget_rows(args.bsp_summary)
 
-    print("\n=== S-fit budget sweep (rest-start, L=[0.01, 0.165, 0.10], h_min=0.15s) ===")
+    print(f"\n=== S-fit budget sweep (rest-start, L=[0.01, 0.165, 0.10], h_min={args.h_min:g}s) ===")
     print(f"{'c':>5} | {'clamp%':>6} | {'seg/s med':>9} | {'pose+t scal/s':>13} | {'+grip scal/s':>12} | {'ratio vs 120':>12} | {'T3 med (s)':>10}")
     for r in s_rows:
         mark = " " if r["clamp_pct"] <= 10.0 else "*"

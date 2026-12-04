@@ -7,7 +7,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from bezier_rfm.fitting import so3
-from bezier_rfm.fitting.bezier import Controls, decode, knot_times
+from bezier_rfm.fitting.bezier import Controls, decode, knot_times, segment_controls
 
 # Per-coordinate bound on a local rotation step, so that each step is at most 0.5 rad.
 ROT_BOUND = 0.5 / np.sqrt(2)
@@ -71,8 +71,8 @@ def join_free(free_pos, free_rot, ends_pos, ends_rot, fix_h0=False):
     return Controls(q_pos, q_rot, free_pos[hi], free_rot[hi])
 
 
-def _residuals(delta, anchor_pos, anchor_rot, ends_pos, ends_rot, h, t, p, r, scale, fix_h0=False):
-    """Return the stacked residuals [p - p_hat, Log(R_hat^T R)] * scale for local chart coordinates.
+def _residuals(delta, anchor_pos, anchor_rot, ends_pos, ends_rot, h, t, p, r, scale, fix_h0=False, reg_weight=0.0):
+    """Return the stacked residuals [p - p_hat, Log(R_hat^T R)] * scale, then the acceleration residuals, for local chart coordinates.
 
     Args:
         delta (jnp.ndarray): Chart coordinates, 6 per free pose, shape (6F,).
@@ -86,9 +86,10 @@ def _residuals(delta, anchor_pos, anchor_rot, ends_pos, ends_rot, h, t, p, r, sc
         r (jnp.ndarray): Target rotations, shape (M, 3, 3).
         scale (float): Residual scale, 1 / sqrt(N).
         fix_h0 (bool): Whether H_0 is fixed to q_0.
+        reg_weight (float): Weight of the endpoint-acceleration penalty; 0 gives no penalty.
 
     Returns:
-        jnp.ndarray: Residuals, shape (6M,).
+        jnp.ndarray: Residuals, shape (6M,), or (6M + 12K,) if reg_weight > 0.
     """
     d = delta.reshape(-1, 6)
     free_pos = anchor_pos + d[:, :3]
@@ -96,14 +97,27 @@ def _residuals(delta, anchor_pos, anchor_rot, ends_pos, ends_rot, h, t, p, r, sc
     c = join_free(free_pos, free_rot, ends_pos, ends_rot, fix_h0)
     p_hat, r_hat = decode(c, h, t)
     rot = jax.vmap(so3.log)(jnp.swapaxes(r_hat, 1, 2) @ r)
-    return scale * jnp.concatenate([p - p_hat, rot], axis=1).ravel()
+    data = scale * jnp.concatenate([p - p_hat, rot], axis=1).ravel()
+    if reg_weight == 0.0:
+        return data
+    # Three geodesic legs b_i -> b_{i+1} per segment; 1 m = 1 rad, as in the data residual.
+    pos, rot = segment_controls(c, h)
+    leg_pos = pos[:, 1:] - pos[:, :-1]
+    rel = jnp.swapaxes(rot[:, :-1], -1, -2) @ rot[:, 1:]
+    leg_rot = jax.vmap(so3.log)(rel.reshape(-1, 3, 3)).reshape(-1, 3, 3)
+    legs = jnp.concatenate([leg_pos, leg_rot], axis=2)
+    # A cubic's acceleration at u = 0 and u = 1 is 6 / h^2 times the second difference of its controls.
+    acc = 6.0 / h[:, None, None] ** 2 * (legs[:, 1:] - legs[:, :-1])
+    # Weight sqrt(lambda h_k / (2T)) makes the sum of squares the trapezoid time-average of |acc|^2 over each segment's ends.
+    weight = jnp.sqrt(reg_weight * h / (2.0 * jnp.sum(h)))
+    return jnp.concatenate([data, (weight[:, None, None] * acc).ravel()])
 
 
-residuals = jax.jit(_residuals, static_argnames="fix_h0")
-jacobian = jax.jit(jax.jacfwd(_residuals), static_argnames="fix_h0")
+residuals = jax.jit(_residuals, static_argnames=("fix_h0", "reg_weight"))
+jacobian = jax.jit(jax.jacfwd(_residuals), static_argnames=("fix_h0", "reg_weight"))
 
 
-def fit(c0, h, t, p, r, n, max_charts=20, rel_tol=1e-12, trf=None, fix_h0=False):
+def fit(c0, h, t, p, r, n, max_charts=20, rel_tol=1e-12, trf=None, fix_h0=False, reg_weight=0.0):
     """Fit the free controls by TRF, re-centering the charts after each local solve.
 
     Args:
@@ -117,6 +131,7 @@ def fit(c0, h, t, p, r, n, max_charts=20, rel_tol=1e-12, trf=None, fix_h0=False)
         rel_tol (float): Stop when a solve lowers the cost by less than this fraction.
         trf (dict | None): Overrides of TRF_OPTIONS.
         fix_h0 (bool): Whether H_0 is fixed to q_0, so the start velocity is zero.
+        reg_weight (float): Weight of the endpoint-acceleration penalty; 0 gives no penalty.
 
     Returns:
         tuple: Fitted Controls (NumPy arrays) and a diagnostics dict.
@@ -128,14 +143,15 @@ def fit(c0, h, t, p, r, n, max_charts=20, rel_tol=1e-12, trf=None, fix_h0=False)
     n_free = len(free_pos)
     ub = np.tile(np.r_[np.full(3, np.inf), np.full(3, ROT_BOUND)], n_free)
     data = (ends_pos, ends_rot, np.asarray(h, float), t, p, r, 1.0 / np.sqrt(n))
-    cost = 0.5 * float(np.sum(np.asarray(residuals(np.zeros(6 * n_free), free_pos, free_rot, *data, fix_h0=fix_h0)) ** 2))
+    kw = {"fix_h0": fix_h0, "reg_weight": float(reg_weight)}
+    cost = 0.5 * float(np.sum(np.asarray(residuals(np.zeros(6 * n_free), free_pos, free_rot, *data, **kw)) ** 2))
     history = [{"cost": cost}]
     for _ in range(max_charts):
         anchors = (free_pos, free_rot)
         sol = least_squares(
-            lambda x: np.asarray(residuals(x, *anchors, *data, fix_h0=fix_h0)),
+            lambda x: np.asarray(residuals(x, *anchors, *data, **kw)),
             np.zeros(6 * n_free),
-            jac=lambda x: np.asarray(jacobian(x, *anchors, *data, fix_h0=fix_h0)),
+            jac=lambda x: np.asarray(jacobian(x, *anchors, *data, **kw)),
             bounds=(-ub, ub),
             **options,
         )

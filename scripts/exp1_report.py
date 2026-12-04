@@ -75,8 +75,13 @@ def inspect_fit(actions_path):
             meta = json.loads(data.attrs["bezier"])
             rule = meta["rule"]
             c_val = float(meta["c"])
+            h_min = float(meta.get("h_min", 0.15))
             family = "S-fit" if rule == "S" else "E-fit"
             label = f"{family} c={c_val:g}"
+            if abs(h_min - 0.15) > 1e-6:
+                # Other h_min values get their own Pareto curve, so points at the same c do not collide.
+                label = f"{family} h={h_min:.2f} c={c_val:g}"
+                family = f"{family} (h={h_min:.2f})"
             seg_rates, pt_rates, tot_rates, knot_h = [], [], [], {}
             clamps, total_segs = 0, 0
             for name in demos:
@@ -86,7 +91,7 @@ def inspect_fit(actions_path):
                 seg_rates.append(k / dur)
                 pt_rates.append((13 * k - 6) / dur)
                 tot_rates.append((15 * k - 7) / dur)
-                clamps += int(np.sum(h <= 0.151))
+                clamps += int(np.sum(h <= h_min + 1e-3))
                 total_segs += k
                 knot_h[name] = h
             return {
@@ -254,6 +259,8 @@ def plot_pareto(entries, raw_entry, out_path):
     styles = {
         "S-fit": ("#1f77b4", "o-", 2.2),
         "E-fit": ("#d62728", "s--", 2.0),
+        "S-fit (h=0.10)": ("#17becf", "o:", 2.2),
+        "E-fit (h=0.10)": ("#e377c2", "s:", 2.0),
         "BSP-10D": ("#ff7f0e", "^-", 2.0),
         "BSP-9D": ("#9467bd", "D-", 2.0),
         "LieSpline-unw": ("#2ca02c", "v-", 2.0),
@@ -443,7 +450,7 @@ def main():
         for e in entries:
             e["vs_s"] = paired_stats(ref_s["runs"], e["runs"])
 
-    fam_order = {"S-fit": 0, "E-fit": 1, "BSP-9D": 2, "BSP-10D": 3, "LieSpline-unw": 4, "LieSpline-wt": 5}
+    fam_order = {"S-fit": 0, "S-fit (h=0.10)": 0.5, "E-fit": 1, "E-fit (h=0.10)": 1.5, "BSP-9D": 2, "BSP-10D": 3, "LieSpline-unw": 4, "LieSpline-wt": 5}
     entries.sort(key=lambda e: (fam_order.get(e["fit"]["family"], 9), e["fit"]["pose_t_scal_s"]))
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
