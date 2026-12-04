@@ -1,5 +1,6 @@
 """Train the joint RFM policy (plan.md 12): one flow over poses, log-durations and the spline gripper channel.
-The config key "arch" picks H41 (JointRFM, default) or H45 (SegmentRFM, docs/h45_architecture.md).
+The config key "arch" picks H41 (JointRFM, default), H45 (SegmentRFM, docs/h45_architecture.md) or H48 "unet"
+(SegmentUNet, docs/unet_implementation_plan.md).
 
 Run from the repo root:
     uv run python scripts/train_joint.py --run checkpoints/h41_joint
@@ -7,6 +8,7 @@ Run from the repo root:
     uv run python scripts/train_joint.py --config configs/tool_hang_h45.json --run checkpoints/h47_handle --handle-rfm
     uv run python scripts/train_joint.py --run checkpoints/h41_pilot --windows data/robomimic/datasets/tool_hang/ph/windows_K3_c2.50_g5_rest_pilot_joint.hdf5 \
         --steps 20000 --block-steps 500 --n-evals 20 --wandb disabled
+    uv run python scripts/train_joint.py --config configs/tool_hang_h45.json --run checkpoints/h47_s1 --seed 1
     uv run python scripts/train_joint.py --run checkpoints/h41_joint --resume   # continue after a stop
 The W&B key comes only from the WANDB_API_KEY environment variable.
 """
@@ -30,6 +32,7 @@ from bezier_rfm.flow_matching import h45
 from bezier_rfm.flow_matching import joint as jt
 from bezier_rfm.manifolds import pose
 from bezier_rfm.models.joint import JointRFM, SegmentRFM
+from bezier_rfm.models.unet import SegmentUNet
 from bezier_rfm.training import decay_mask, make_block, save_checkpoint
 from train import init_wandb, load_resume, save_resume
 from train_two_stage import Probe
@@ -42,15 +45,19 @@ def build(cfg, rngs):
     """Pick the flow module and build the network of a run's architecture.
 
     Args:
-        cfg (dict): Run config; "arch" is "h41" (default) or "h45".
+        cfg (dict): Run config; "arch" is "h41" (default), "h45" or "unet".
         rngs (nnx.Rngs): Keys with streams params and dropout.
 
     Returns:
-        tuple: Flow module (joint or h45) and the network (JointRFM or SegmentRFM).
+        tuple: Flow module (joint or h45) and the network (JointRFM, SegmentRFM or SegmentUNet).
     """
     if cfg.get("arch", "h41") == "h45":
         return h45, SegmentRFM(rngs, seg_dim=22 if cfg.get("handle_rfm", False) else 19, depth=cfg.get("depth", 8),
                                dropout=cfg["dropout"], causal=cfg["causal"], film_y=cfg.get("film_y", True))
+    if cfg.get("arch") == "unet":
+        return h45, SegmentUNet(rngs, seg_dim=22 if cfg.get("handle_rfm", False) else 19,
+                                down_dims=tuple(cfg.get("down_dims", (256, 512, 1024))),
+                                kernel_size=cfg.get("kernel_size", 5))
     return jt, JointRFM(rngs, dropout=cfg["dropout"])
 
 
@@ -140,7 +147,7 @@ def main():
     ap.add_argument("--config", default="configs/tool_hang_joint.json")
     ap.add_argument("--run", required=True, help="run directory, e.g. checkpoints/h41_joint")
     ap.add_argument("--windows", help="joint window file (overrides the config)")
-    for k in ("steps", "block_steps", "n_evals", "depth"):
+    for k in ("steps", "block_steps", "n_evals", "depth", "seed"):
         ap.add_argument("--" + k.replace("_", "-"), type=int, help=f"{k} (overrides the config)")
     for k in ("lr", "weight_decay", "dropout"):
         ap.add_argument("--" + k.replace("_", "-"), type=float, help=f"{k} (overrides the config)")
@@ -158,7 +165,7 @@ def main():
         cfg = json.loads(Path(args.config).read_text())
         if args.windows:
             cfg["windows"] = args.windows
-        for k in ("steps", "block_steps", "n_evals", "depth", "lr", "weight_decay", "dropout"):
+        for k in ("steps", "block_steps", "n_evals", "depth", "seed", "lr", "weight_decay", "dropout"):
             if getattr(args, k) is not None:
                 cfg[k] = getattr(args, k)
         if args.handle_rfm:

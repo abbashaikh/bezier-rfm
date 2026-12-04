@@ -4,6 +4,8 @@ Run from the repo root (CPU, so exact-equality checks are deterministic):
     JAX_PLATFORMS=cpu uv run python scripts/check_h45.py
     uv run python scripts/check_h45.py --overfit     # 8-window overfit gate on the GPU
     uv run python scripts/check_h45.py --overfit --handle-rfm
+    JAX_PLATFORMS=cpu uv run python scripts/check_h45.py --arch unet   # H48 SegmentUNet model checks
+    uv run python scripts/check_h45.py --overfit --arch unet
 """
 
 import argparse
@@ -21,6 +23,7 @@ from bezier_rfm.flow_matching import two_stage as ts
 from bezier_rfm.manifolds import pose
 from bezier_rfm.flow_matching import joint as jt
 from bezier_rfm.models.joint import SegmentRFM
+from bezier_rfm.models.unet import SegmentUNet
 from bezier_rfm.policy.executor import window_controls
 from bezier_rfm.policy.joint_executor import JointExecutor
 from bezier_rfm.training import train
@@ -313,6 +316,34 @@ def check_model(w, stats, causal, handle_rfm):
     return ok
 
 
+def check_unet(w, stats, handle_rfm):
+    """Check the SegmentUNet parameter count, output shape, finite gradients, and jitted loss and sampler.
+
+    Args:
+        w (dict): Training windows of h45.load_windows.
+        stats (h45.Stats): Scales fitted on w, with the handle scales if handle_rfm.
+        handle_rfm (bool): Handles as world poses.
+    """
+    model = SegmentUNet(nnx.Rngs(params=0), seg_dim=SEG_DIM[handle_rfm])
+    n_params = sum(a.size for a in jax.tree.leaves(nnx.state(model, nnx.Param)))
+    rows = np.random.default_rng(0).choice(len(w["demo"]), 64, replace=False)
+    sub = {k: v[rows] for k, v in w.items()}
+    x1, cond = h45.target_state(sub, handle_rfm=handle_rfm), h45.make_cond(sub, stats)
+    key = jax.random.PRNGKey(0)
+    x0, t = h45.sample_prior(key, cond, stats), jax.random.uniform(key, (64,))
+    out = model(*h45.features(h45.path(x0, x1, t)[0], stats), cond.obs, cond.start, t)
+    loss = lambda m: (h45.loss(m, x0, x1, t, cond, stats) * h45.LOSS_WEIGHTS).sum(1).mean()
+    grads = jax.tree.leaves(nnx.grad(loss)(model))
+    finite = all(bool(jnp.all(jnp.isfinite(g))) for g in grads)
+    n_zero = sum(bool(jnp.all(g == 0)) for g in grads)
+    xs = nnx.jit(lambda m: h45.sample(m, x0, cond, stats, 3))(model)
+    print(f"[unet handle_rfm={handle_rfm}] {n_params / 1e6:.3f}M parameters; output {out.shape}; jit loss "
+          f"{float(nnx.jit(loss)(model)):.3f}; finite grads {finite}; all-zero grad leaves {n_zero}/{len(grads)}; "
+          f"finite samples {bool(jnp.all(jnp.isfinite(xs.pos)))}")
+    assert 65e6 < n_params < 68e6 and out.shape == (64, K, 15) and finite and n_zero == 0
+    assert bool(jnp.all(jnp.isfinite(xs.pos)))
+
+
 def sample_scores(xj, h, i, ws, ex_args):
     """Score one sample against its target window in float64: pose RMS, timing error, gripper match, knot jumps.
 
@@ -350,7 +381,7 @@ def overfit(args, w, tr, stats):
     """Overfit eight windows (H28 selection) with dropout 0 and jitter on, then check recovery, C1 and q_0 invariance.
 
     Args:
-        args (argparse.Namespace): steps, block_steps, draws, n_samples, nfe, seed, handle_rfm.
+        args (argparse.Namespace): steps, block_steps, draws, n_samples, nfe, seed, handle_rfm, arch.
         w (dict): All windows of h45.load_windows.
         tr (np.ndarray): Training window indices.
         stats (h45.Stats): Scales fitted on the training windows.
@@ -373,7 +404,11 @@ def overfit(args, w, tr, stats):
         terms = h45.loss(m, h45.sample_prior(k0, c, stats), x1_b, jax.random.uniform(kt, rep.shape), c, stats).mean(0)
         return jnp.sum(terms * h45.LOSS_WEIGHTS), terms
 
-    model = SegmentRFM(nnx.Rngs(params=args.seed, dropout=args.seed + 1), seg_dim=SEG_DIM[args.handle_rfm], dropout=0.0)
+    if args.arch == "unet":
+        model = SegmentUNet(nnx.Rngs(params=args.seed), seg_dim=SEG_DIM[args.handle_rfm])
+    else:
+        model = SegmentRFM(nnx.Rngs(params=args.seed, dropout=args.seed + 1), seg_dim=SEG_DIM[args.handle_rfm],
+                           dropout=0.0)
     t0 = time.time()
     log_fn = lambda b, losses, aux, lr, ema: print(
         f"block {b} step {(b + 1) * args.block_steps} loss {losses.mean():.4f} "
@@ -464,6 +499,7 @@ def main():
     ap.add_argument("--nfe", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--handle-rfm", action="store_true", help="overfit gate with world-frame handles")
+    ap.add_argument("--arch", choices=["h45", "unet"], default="h45", help="network of the model checks and overfit gate")
     args = ap.parse_args()
 
     w = h45.load_windows(args.windows)
@@ -475,6 +511,12 @@ def main():
         overfit(args, w, tr, h45.fit_stats(wt, handle_rfm=args.handle_rfm))
         return
     stats = h45.fit_stats(wt, handle_rfm=True)
+    if args.arch == "unet":
+        # The data, frame and executor checks do not depend on the network; run them with --arch h45.
+        for handle_rfm in (False, True):
+            check_unet(wt, stats if handle_rfm else h45.fit_stats(wt), handle_rfm)
+        print("all checks passed")
+        return
     print("[stats] " + ", ".join(f"{k} {np.round(np.asarray(v), 4).tolist()}" for k, v in stats._asdict().items()
                                  if np.size(v) <= 3))
     assert all(bool(jnp.all(jnp.isfinite(a))) for a in stats)
