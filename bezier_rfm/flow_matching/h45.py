@@ -1,5 +1,5 @@
-"""H45 segment RFM policy (docs/h45_architecture.md): world-frame knots, knot-relative handles, log-durations and
-gripper channel, one token per segment."""
+"""H45 segment RFM policy (docs/h45_architecture.md): world-frame knots, knot-relative handles (or world-frame handles
+with handle_rfm), log-durations and gripper channel, one token per segment."""
 
 from typing import NamedTuple
 
@@ -24,11 +24,14 @@ durations = jt.durations
 
 
 class State(NamedTuple):
-    """Generated state: world knots q_1..q_K, knot-relative handle tangents, log-durations, gripper knots and handles."""
+    """Generated state: world knots q_1..q_K, handles, log-durations, gripper knots and handles.
 
-    pos: jnp.ndarray  # (n, K, 3)
-    rot: jnp.ndarray  # (n, K, 3, 3)
-    d: jnp.ndarray  # (n, K, 6): H_k = exp_{q_k}(d_k), world translation then q_k-body rotation vector
+    Without handle_rfm the handles are tangents d_k at q_k; with handle_rfm they are world poses H_k after the knots.
+    """
+
+    pos: jnp.ndarray  # (n, K, 3), or (n, 2K, 3) with handle_rfm: q_1..q_K then H_1..H_K
+    rot: jnp.ndarray  # (n, K, 3, 3), or (n, 2K, 3, 3) with handle_rfm
+    d: jnp.ndarray  # (n, K, 6): H_k = exp_{q_k}(d_k), world translation then q_k-body rotation vector; (n, K, 0) with handle_rfm
     y: jnp.ndarray  # (n, K): log h_1..h_K
     g: jnp.ndarray  # (n, K): g_1..g_K
     dG: jnp.ndarray  # (n, K): G_k - g_k
@@ -37,9 +40,9 @@ class State(NamedTuple):
 class Tangent(NamedTuple):
     """Flow velocity of a State: world translation and body rotation of the knots, then the Euclidean parts."""
 
-    v: jnp.ndarray  # (n, K, 3)
-    w: jnp.ndarray  # (n, K, 3)
-    d: jnp.ndarray  # (n, K, 6)
+    v: jnp.ndarray  # (n, K, 3), or (n, 2K, 3) with handle_rfm
+    w: jnp.ndarray  # (n, K, 3), or (n, 2K, 3) with handle_rfm
+    d: jnp.ndarray  # (n, K, 6), or (n, K, 0) with handle_rfm
     y: jnp.ndarray  # (n, K)
     g: jnp.ndarray  # (n, K)
     dG: jnp.ndarray  # (n, K)
@@ -81,6 +84,13 @@ class Stats(NamedTuple):
     s_g: jnp.ndarray  # (): RMS(g_k - g_0)
     s_big_g: jnp.ndarray  # (): RMS(G_k - g_k)
     gv0_rms: jnp.ndarray  # ()
+    # Set only with handle_rfm, so the mode is part of the pytree structure (static under jit) and of stats.json.
+    h_pos_scale: jnp.ndarray = None  # (): RMS of H_k - anchor
+    h_rot_scale: jnp.ndarray = None  # ()
+
+
+def _handle_rfm(stats):
+    return stats.h_pos_scale is not None
 
 
 def anchor(obs):
@@ -108,11 +118,12 @@ def world_v0(q0_rot, v0):
     return jnp.concatenate([v0[:, :3], (q0_rot @ v0[:, 3:, None])[..., 0]], -1)
 
 
-def fit_stats(w):
+def fit_stats(w, handle_rfm=False):
     """Fit all scales on training windows.
 
     Args:
         w (dict): Window arrays of load_windows.
+        handle_rfm (bool): Also fit the world-frame handle scales, which selects the handle_rfm mode.
 
     Returns:
         Stats: Scales as float32 arrays.
@@ -137,7 +148,10 @@ def fit_stats(w):
         log_h_min=y.min(), log_h_max=y.max(), mu_h=y.mean(), sigma_h=y.std(),
         s_g=rms(g[:, 1:] - g[:, :1]), s_big_g=rms(big_g[:, 1:] - g[:, 1:]), gv0_rms=rms(w["grip_v0"]),
     )
-    return Stats(*[jnp.asarray(a, jnp.float32) for a in s])
+    if handle_rfm:
+        s = s._replace(h_pos_scale=spline._rms_pos(hp[:, 1:] - a_pos[:, None]),
+                       h_rot_scale=spline._rms_rot(spline._angle(a_rot[:, None], hr[:, 1:])))
+    return Stats(*[None if a is None else jnp.asarray(a, jnp.float32) for a in s])
 
 
 def start_token(q0_pos, q0_rot, v0w, g0, gv0, stats):
@@ -219,25 +233,30 @@ def jitter_cond(key, cond, stats, pos_std, rot_std, vel_std):
     return cond._replace(start=start_token(q0_pos, q0_rot, v0w, cond.g0, cond.gv0, stats))
 
 
-def target_state(w, dtype=jnp.float32):
+def target_state(w, dtype=jnp.float32, handle_rfm=False):
     """Build the targets of windows.
 
     Args:
         w (dict): Window arrays of load_windows.
         dtype (jnp.dtype): Output dtype; float64 needs jax.enable_x64.
+        handle_rfm (bool): Handles as world poses after the knots instead of knot tangents.
 
     Returns:
         State: Targets.
     """
     f = lambda a: jnp.asarray(a, dtype)
     qp, qr = w["q_pos"][:, 1:], w["q_rot"][:, 1:]
-    d =jnp.concatenate(pose.log(qp, qr, w["H_pos"][:, 1:], w["H_rot"][:, 1:]), -1)
+    if handle_rfm:
+        qp, qr = np.concatenate([qp, w["H_pos"][:, 1:]], 1), np.concatenate([qr, w["H_rot"][:, 1:]], 1)
+        d = np.zeros(qp.shape[:1] + (K, 0))
+    else:
+        d = jnp.concatenate(pose.log(qp, qr, w["H_pos"][:, 1:], w["H_rot"][:, 1:]), -1)
     return State(f(qp), f(qr), f(d), f(np.log(w["h"])), f(w["grip_g"][:, 1:]),
                  f(w["grip_G"][:, 1:] - w["grip_g"][:, 1:]))
 
 
 def to_joint(x):
-    """Decode states to the joint-policy layout: H_k = exp_{q_k}(d_k), G_k = g_k + dG_k.
+    """Decode states to the joint-policy layout: H_k = exp_{q_k}(d_k) (as is with handle_rfm), G_k = g_k + dG_k.
 
     Args:
         x (State): States.
@@ -245,6 +264,8 @@ def to_joint(x):
     Returns:
         jt.State: Poses q_1..q_K then H_1..H_K, log-durations, gripper knots and handles.
     """
+    if x.pos.shape[1] == 2 * K:
+        return jt.State(x.pos, x.rot, x.y, x.g, x.g + x.dG)
     hp, hr = pose.exp(x.pos, x.rot, x.d[..., :3], x.d[..., 3:])
     return jt.State(jnp.concatenate([x.pos, hp], 1), jnp.concatenate([x.rot, hr], 1), x.y, x.g, x.g + x.dG)
 
@@ -254,7 +275,7 @@ def _d_scale(stats):
 
 
 def sample_prior(key, cond, stats):
-    """Draw prior states: random-walk knots from the observed anchor, Gaussian handles, log h and gripper channel.
+    """Draw prior states: random-walk knots from the observed anchor, handles around them, log h and gripper channel.
 
     Args:
         key (jax.Array): PRNG key.
@@ -265,17 +286,21 @@ def sample_prior(key, cond, stats):
         State: Prior samples.
     """
     kp, kd, ky, kg, kb = jax.random.split(key, 5)
-    # ts.sample_prior also draws handles; only its K knots are used.
+    # ts.sample_prior also draws handles H_0 = exp_{q_0}(handle scales * N(0, I)); handle_rfm keeps them as the
+    # coupled handle prior, otherwise only its K knots are used.
     p = ts.sample_prior(kp, cond.a_pos, cond.a_rot, stats)
     n = cond.g0.shape[0]
-    d = _d_scale(stats) * jax.random.normal(kd, (n, K, 6))
+    if _handle_rfm(stats):
+        pos, rot, d = p.pos, p.rot, jnp.zeros((n, K, 0))
+    else:
+        pos, rot, d = p.pos[:, :K], p.rot[:, :K], _d_scale(stats) * jax.random.normal(kd, (n, K, 6))
     y = stats.mu_h + stats.sigma_h * jax.random.normal(ky, (n, K))
     g = cond.g0[:, None] + stats.s_g * jax.random.normal(kg, (n, K))
-    return State(p.pos[:, :K], p.rot[:, :K], d, y, g, stats.s_big_g * jax.random.normal(kb, (n, K)))
+    return State(pos, rot, d, y, g, stats.s_big_g * jax.random.normal(kb, (n, K)))
 
 
 def path(x0, x1, t):
-    """Return the point x_t on the path from x0 to x1 (geodesic knots, straight Euclidean parts) and its velocity.
+    """Return the point x_t on the path from x0 to x1 (geodesic poses, straight Euclidean parts) and its velocity.
 
     Args:
         x0 (State): Prior states.
@@ -300,13 +325,16 @@ def features(x, stats):
         stats (Stats): Scales.
 
     Returns:
-        tuple: Segment features (n, K, 19), normalized log h (n, K) and its backward difference (n, K).
+        tuple: Segment features (n, K, 19), or (n, K, 22) with handle_rfm, normalized log h (n, K) and its backward
+            difference (n, K).
     """
     y_n = (x.y - stats.mu_h) / stats.sigma_h
     # y_0 := y_1, so dy_1 = 0 and segment k never sees y_{k+1}.
     dy = y_n - jnp.concatenate([y_n[:, :1], y_n[:, :-1]], 1)
-    seg = jnp.concatenate([ts._scale(x.pos, stats.start_min, stats.start_max), ts.rot6d(x.rot), x.d / _d_scale(stats),
-                           x.g[..., None], (x.dG / stats.s_big_g)[..., None], y_n[..., None], dy[..., None]], -1)
+    pose_f = lambda p, r: [ts._scale(p, stats.start_min, stats.start_max), ts.rot6d(r)]
+    handle = pose_f(x.pos[:, K:], x.rot[:, K:]) if _handle_rfm(stats) else [x.d / _d_scale(stats)]
+    seg = jnp.concatenate(pose_f(x.pos[:, :K], x.rot[:, :K]) + handle +
+                          [x.g[..., None], (x.dG / stats.s_big_g)[..., None], y_n[..., None], dy[..., None]], -1)
     return seg, y_n, dy
 
 
@@ -321,15 +349,21 @@ def velocity(model, x, t, cond, stats):
         stats (Stats): Scales.
 
     Returns:
-        Tangent: Velocities, omega in each knot's body frame.
+        Tangent: Velocities, omega in each pose's body frame.
     """
     seg, y_n, dy = features(x, stats)
     out = model(seg, y_n, dy, cond.obs, cond.start, t)
     v, w = out[..., :3] * stats.q_pos_scale, out[..., 3:6] * stats.q_rot_scale
+    if _handle_rfm(stats):
+        # Columns 6:12 are the world velocity of H_k, appended after the knots.
+        v = jnp.concatenate([v, out[..., 6:9] * stats.h_pos_scale], 1)
+        w = jnp.concatenate([w, out[..., 9:12] * stats.h_rot_scale], 1)
+        d = out[..., 6:6]
+    else:
+        d = out[..., 6:12] * _d_scale(stats)
     # The network predicts world omega; omega_body = R_t^T omega_world.
     w = (jnp.swapaxes(x.rot, -1, -2) @ w[..., None])[..., 0]
-    return Tangent(v, w, out[..., 6:12] * _d_scale(stats), out[..., 12] * stats.sigma_h, out[..., 13] * stats.s_g,
-                   out[..., 14] * stats.s_big_g)
+    return Tangent(v, w, d, out[..., 12] * stats.sigma_h, out[..., 13] * stats.s_g, out[..., 14] * stats.s_big_g)
 
 
 def loss(model, x0, x1, t, cond, stats):
@@ -350,13 +384,16 @@ def loss(model, x0, x1, t, cond, stats):
     pred = velocity(model, xt, t, cond, stats)
     ms = lambda a, b, s: jnp.mean((((a - b) / s) ** 2).reshape(a.shape[0], -1), -1)
     grip = 0.5 * (ms(pred.g, u.g, stats.s_g) + ms(pred.dG, u.dG, stats.s_big_g))
-    return jnp.stack([ms(pred.v, u.v, stats.q_pos_scale), ms(pred.w, u.w, stats.q_rot_scale),
-                      ms(pred.d[..., :3], u.d[..., :3], stats.handle_pos), ms(pred.d[..., 3:], u.d[..., 3:], stats.handle_rot),
-                      ms(pred.y, u.y, stats.sigma_h), grip], -1)
+    if _handle_rfm(stats):
+        h = [ms(pred.v[:, K:], u.v[:, K:], stats.h_pos_scale), ms(pred.w[:, K:], u.w[:, K:], stats.h_rot_scale)]
+    else:
+        h = [ms(pred.d[..., :3], u.d[..., :3], stats.handle_pos), ms(pred.d[..., 3:], u.d[..., 3:], stats.handle_rot)]
+    return jnp.stack([ms(pred.v[:, :K], u.v[:, :K], stats.q_pos_scale), ms(pred.w[:, :K], u.w[:, :K], stats.q_rot_scale),
+                      *h, ms(pred.y, u.y, stats.sigma_h), grip], -1)
 
 
 def sample(model, x0, cond, stats, n_steps):
-    """Integrate the flow from t = 0 to 1 with exp-Euler knot steps, rotation projection and Euler steps elsewhere.
+    """Integrate the flow from t = 0 to 1 with exp-Euler pose steps, rotation projection and Euler steps elsewhere.
 
     Args:
         model (callable): SegmentRFM.

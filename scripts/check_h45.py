@@ -3,6 +3,7 @@
 Run from the repo root (CPU, so exact-equality checks are deterministic):
     JAX_PLATFORMS=cpu uv run python scripts/check_h45.py
     uv run python scripts/check_h45.py --overfit     # 8-window overfit gate on the GPU
+    uv run python scripts/check_h45.py --overfit --handle-rfm
 """
 
 import argparse
@@ -28,6 +29,7 @@ from train_h28 import THRESH, select_windows, spline_points
 
 K = h45.K
 JITTER = {"pos": 0.010, "rot": 0.026, "vel": 0.15}  # spec 4.2 defaults
+SEG_DIM = {False: 19, True: 22}  # segment-token width per handle_rfm mode
 _points = jax.jit(spline_points)
 
 
@@ -111,6 +113,17 @@ def check_decode(w):
           f"G {big_g:.1e}")
     assert max(e64) < 1e-14 and max(e32) < 1e-6 and big_g < 1e-6
 
+    # handle_rfm: H_k are generated as world poses after the knots, so the decode is the identity.
+    poses = np.concatenate([w["q_pos"][:, 1:], hp], 1), np.concatenate([w["q_rot"][:, 1:], hr], 1)
+    with jax.enable_x64(True):
+        xh64 = jax.device_get(h45.to_joint(h45.target_state(w, jnp.float64, handle_rfm=True)))
+    xh = jax.device_get(h45.to_joint(h45.target_state(w, handle_rfm=True)))
+    eh64 = (np.abs(xh64.pos - poses[0]).max(), rot_gap(xh64.rot, poses[1]))
+    eh32 = (np.abs(xh.pos - poses[0]).max(), rot_gap(xh.rot, poses[1]))
+    print(f"[decode handle_rfm] q and H as stored: float64 pos {eh64[0]:.1e} m rot {eh64[1]:.1e} rad; "
+          f"float32 pos {eh32[0]:.1e} m rot {eh32[1]:.1e} rad")
+    assert max(eh64) < 1e-14 and max(eh32) < 1e-6
+
 
 def check_cond(w, stats):
     """Check conditioning shapes and ranges, the start-token fields and the jitter.
@@ -150,47 +163,51 @@ def check_cond(w, stats):
     assert same and np.array_equal(j.start[:, 17:], c.start[:, 17:]) and nrm_j < 1e-5
 
 
-def check_prior_path(w, stats):
+def check_prior_path(w, stats, handle_rfm):
     """Check prior shapes, scales and anchor, and that the path ends at the prior and the target.
 
     Args:
         w (dict): Training windows of h45.load_windows.
-        stats (h45.Stats): Scales fitted on w.
+        stats (h45.Stats): Scales fitted on w, with the handle scales if handle_rfm.
+        handle_rfm (bool): Handles as world poses.
 
     Returns:
         None: Nothing.
     """
-    cond, x1 = h45.make_cond(w, stats), h45.target_state(w)
+    cond, x1 = h45.make_cond(w, stats), h45.target_state(w, handle_rfm=handle_rfm)
     x0 = h45.sample_prior(jax.random.PRNGKey(1), cond, stats)
     n = x1.y.shape[0]
+    assert jax.tree.map(jnp.shape, x0) == jax.tree.map(jnp.shape, x1)
     step0 = float(jnp.sqrt(jnp.mean((x0.pos[:, 0] - cond.a_pos) ** 2)))
     rms = lambda a: np.round(np.sqrt(np.mean(np.asarray(a) ** 2, axis=tuple(range(a.ndim - 1)))), 4)
-    print(f"[prior] shapes {[a.shape for a in x0]}; step-0 RMS {step0:.4f} (knot_pos[0] {float(stats.knot_pos[0]):.4f}); "
-          f"d RMS {rms(x0.d)} (handle_pos {float(stats.handle_pos):.4f}, handle_rot {float(stats.handle_rot):.4f}); "
+    # Handle offsets of the prior: the drawn tangents, or log_{q_k}(H_k) of the coupled world-frame handles.
+    d = jnp.concatenate(pose.log(x0.pos[:, :K], x0.rot[:, :K], x0.pos[:, K:], x0.rot[:, K:]), -1) if handle_rfm else x0.d
+    print(f"[prior handle_rfm={handle_rfm}] shapes {[a.shape for a in x0]}; step-0 RMS {step0:.4f} "
+          f"(knot_pos[0] {float(stats.knot_pos[0]):.4f}); handle offset RMS {rms(d)} (handle_pos "
+          f"{float(stats.handle_pos):.4f}, handle_rot {float(stats.handle_rot):.4f}); "
           f"mean g - g0 {float(jnp.mean(x0.g - cond.g0[:, None])):.4f}, mean dG {float(jnp.mean(x0.dG)):.4f}")
     gap = 0.0
     for t, ref in ((0.0, x0), (1.0, x1)):
         xt, _ = h45.path(x0, x1, jnp.full(n, t))
-        gap = max(gap, max(float(jnp.abs(a - b).max()) for a, b in zip(xt, ref)))
-    print(f"[path] max |x_t - endpoint| at t = 0 and 1: {gap:.1e}")
+        gap = max(gap, max(float(jnp.abs(a - b).max(initial=0.0)) for a, b in zip(xt, ref)))
+    print(f"[path handle_rfm={handle_rfm}] max |x_t - endpoint| at t = 0 and 1: {gap:.1e}")
     assert gap < 1e-5
 
 
-def check_executor_h45(path, w):
+def check_executor_h45(w, handle_rfm):
     """Chain the grid-0 windows of each demo through JointExecutor twice, from raw windows and from H45 targets.
 
     The H45 path is target_state -> to_joint -> jt.executor_window in float64, the same decode as inference.
 
     Args:
-        path (str): Joint window file.
         w (dict): Windows of h45.load_windows.
+        handle_rfm (bool): Handles as world poses.
 
     Returns:
         None: Nothing.
     """
-    check_executor(path, w)
     with jax.enable_x64(True):
-        xj = jax.device_get(h45.to_joint(h45.target_state(w, jnp.float64)))
+        xj = jax.device_get(h45.to_joint(h45.target_state(w, jnp.float64, handle_rfm=handle_rfm)))
     # GT log h stays unclipped: the oracle needs exact durations.
     h = np.exp(xj.y)
     cmd_gap, hand, n_cmd, n_win, contiguous = 0.0, np.zeros(5), 0, 0, True
@@ -222,14 +239,14 @@ def check_executor_h45(path, w):
         idx_all = np.concatenate(idx_all)
         contiguous &= bool(np.array_equal(idx_all, np.arange(idx_all[0], idx_all[0] + len(idx_all))))
         n_cmd, n_win = n_cmd + len(idx_all), n_win + len(sel)
-    print(f"[executor h45] {n_win} chained windows, {n_cmd} commands, 20 Hz indices contiguous {contiguous}; "
+    print(f"[executor h45 handle_rfm={handle_rfm}] {n_win} chained windows, {n_cmd} commands, 20 Hz indices contiguous {contiguous}; "
           f"max |cmd(h45) - cmd(raw)| {cmd_gap:.1e}; handover gaps q_pos {hand[0]:.1e} q_rot {hand[1]:.1e} "
           f"v0 {hand[2]:.1e} g {hand[3]:.1e} gv {hand[4]:.1e}")
     assert contiguous and cmd_gap < 1e-14 and hand.max() < 1e-12
 
 
 def perturb_segment(key, x, j):
-    """Change every generated variable of segment j: knot pose, handle tangent, log h, gripper knot and handle.
+    """Change every generated variable of segment j: knot pose, handle (tangent or world pose), log h, gripper channel.
 
     Args:
         key (jax.Array): PRNG key.
@@ -240,27 +257,33 @@ def perturb_segment(key, x, j):
         h45.State: States with segment j changed.
     """
     e = jax.random.normal(key, (x.pos.shape[0], 6 + 6 + 3))
-    pos, rot = pose.exp(x.pos[:, j], x.rot[:, j], 0.05 * e[:, :3], 0.3 * e[:, 3:6])
-    return h45.State(x.pos.at[:, j].set(pos), x.rot.at[:, j].set(rot), x.d.at[:, j].add(0.02 * e[:, 6:12]),
+    # Knot q_j, and with handle_rfm also the world handle H_j at row K + j.
+    rows = (j, K + j) if x.pos.shape[1] == 2 * K else (j,)
+    pos, rot = x.pos, x.rot
+    for i, c in zip(rows, (0, 6)):
+        p, r = pose.exp(pos[:, i], rot[:, i], 0.05 * e[:, c:c + 3], 0.3 * e[:, c + 3:c + 6])
+        pos, rot = pos.at[:, i].set(p), rot.at[:, i].set(r)
+    return h45.State(pos, rot, x.d.at[:, j].add(0.02 * e[:, 6:6 + x.d.shape[-1]]),
                      x.y.at[:, j].add(0.5 * e[:, 12]), x.g.at[:, j].add(0.5 * e[:, 13]), x.dG.at[:, j].add(0.3 * e[:, 14]))
 
 
-def check_model(w, stats, causal):
+def check_model(w, stats, causal, handle_rfm):
     """Check parameter count, output shape, finite loss and gradients, and causal invariance across segments.
 
     Args:
         w (dict): Training windows of h45.load_windows.
-        stats (h45.Stats): Scales fitted on w.
+        stats (h45.Stats): Scales fitted on w, with the handle scales if handle_rfm.
         causal (bool): Build the model with the causal mask.
+        handle_rfm (bool): Handles as world poses.
 
     Returns:
         bool: True when segment k is unchanged by every perturbation of the later segments.
     """
-    model = SegmentRFM(nnx.Rngs(params=0, dropout=1), causal=causal)
+    model = SegmentRFM(nnx.Rngs(params=0, dropout=1), seg_dim=SEG_DIM[handle_rfm], causal=causal)
     n_params = sum(a.size for a in jax.tree.leaves(nnx.state(model, nnx.Param)))
     rows = np.random.default_rng(0).choice(len(w["demo"]), 64, replace=False)
     sub = {k: v[rows] for k, v in w.items()}
-    x1, cond = h45.target_state(sub), h45.make_cond(sub, stats)
+    x1, cond = h45.target_state(sub, handle_rfm=handle_rfm), h45.make_cond(sub, stats)
     key = jax.random.PRNGKey(0)
     x0, t = h45.sample_prior(key, cond, stats), jax.random.uniform(key, (64,))
     model.train()
@@ -269,12 +292,12 @@ def check_model(w, stats, causal):
     finite = all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree.leaves(grads)) and bool(jnp.all(jnp.isfinite(terms)))
     # FiLM starts at zero; its kernel must still get a gradient so it can learn.
     film_grad = float(jnp.abs(grads.layers[0].film.kernel[...]).max())
-    print(f"[model causal={causal}] {n_params / 1e6:.3f}M parameters; loss terms "
+    print(f"[model causal={causal} handle_rfm={handle_rfm}] {n_params / 1e6:.3f}M parameters; loss terms "
           f"{dict(zip(h45.TERMS, np.asarray(terms.mean(0)).round(3).tolist()))}; finite grads {finite}; "
           f"max |grad| of layer-0 FiLM kernel {film_grad:.1e}")
     assert finite and film_grad > 0
 
-    # Non-zero FiLM weights, so the test also covers the y path through FiLM.
+    # Non-zero FiLM weights, so the test also covers the FiLM path.
     model.eval()
     for i, layer in enumerate(model.layers):
         layer.film.kernel[...] = 0.05 * jax.random.normal(jax.random.PRNGKey(10 + i), layer.film.kernel.shape)
@@ -286,7 +309,7 @@ def check_model(w, stats, causal):
     for j in (1, 2):
         diff = np.asarray(jnp.abs(out(perturb_segment(jax.random.PRNGKey(j), xt, j)) - base).max(axis=(0, 2)))
         ok &= bool(np.all(diff[:j] < 1e-6))
-        print(f"[causal={causal}] perturb segment {j + 1}: max output change per segment {np.array2string(diff, precision=2)}")
+        print(f"[causal={causal} handle_rfm={handle_rfm}] perturb segment {j + 1}: max output change per segment {np.array2string(diff, precision=2)}")
     return ok
 
 
@@ -327,7 +350,7 @@ def overfit(args, w, tr, stats):
     """Overfit eight windows (H28 selection) with dropout 0 and jitter on, then check recovery, C1 and q_0 invariance.
 
     Args:
-        args (argparse.Namespace): steps, block_steps, draws, n_samples, nfe, seed.
+        args (argparse.Namespace): steps, block_steps, draws, n_samples, nfe, seed, handle_rfm.
         w (dict): All windows of h45.load_windows.
         tr (np.ndarray): Training window indices.
         stats (h45.Stats): Scales fitted on the training windows.
@@ -340,7 +363,7 @@ def overfit(args, w, tr, stats):
     n_win, ns = len(sel), args.n_samples
     for i in range(n_win):
         print(f"  window {i}: demo {ws['demo'][i]} knot {ws['knot'][i]} T {ws['h'][i].sum():.3f} s")
-    x1_win, cond_win = h45.target_state(ws), h45.make_cond(ws, stats)
+    x1_win, cond_win = h45.target_state(ws, handle_rfm=args.handle_rfm), h45.make_cond(ws, stats)
     rep = jnp.repeat(jnp.arange(n_win), args.draws)
     x1_b, cond_b = wl.take(x1_win, rep), wl.take(cond_win, rep)
 
@@ -350,7 +373,7 @@ def overfit(args, w, tr, stats):
         terms = h45.loss(m, h45.sample_prior(k0, c, stats), x1_b, jax.random.uniform(kt, rep.shape), c, stats).mean(0)
         return jnp.sum(terms * h45.LOSS_WEIGHTS), terms
 
-    model = SegmentRFM(nnx.Rngs(params=args.seed, dropout=args.seed + 1), dropout=0.0)
+    model = SegmentRFM(nnx.Rngs(params=args.seed, dropout=args.seed + 1), seg_dim=SEG_DIM[args.handle_rfm], dropout=0.0)
     t0 = time.time()
     log_fn = lambda b, losses, aux, lr, ema: print(
         f"block {b} step {(b + 1) * args.block_steps} loss {losses.mean():.4f} "
@@ -440,30 +463,36 @@ def main():
     ap.add_argument("--n-samples", type=int, default=10)
     ap.add_argument("--nfe", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--handle-rfm", action="store_true", help="overfit gate with world-frame handles")
     args = ap.parse_args()
 
     w = h45.load_windows(args.windows)
     demos = np.unique(w["demo"])
     tr, _ = wl.split(w, demos[wl.val_demos(len(demos))])
     wt = {k: v[tr] for k, v in w.items()}
-    stats = h45.fit_stats(wt)
     print(f"{len(w['demo'])} windows, {len(tr)} training")
     if args.overfit:
-        overfit(args, w, tr, stats)
+        overfit(args, w, tr, h45.fit_stats(wt, handle_rfm=args.handle_rfm))
         return
+    stats = h45.fit_stats(wt, handle_rfm=True)
     print("[stats] " + ", ".join(f"{k} {np.round(np.asarray(v), 4).tolist()}" for k, v in stats._asdict().items()
                                  if np.size(v) <= 3))
     assert all(bool(jnp.all(jnp.isfinite(a))) for a in stats)
+    # Without handle_rfm only the handle scales are left unset.
+    stats_d = h45.fit_stats(wt)
+    assert stats_d.h_pos_scale is None and all(bool(jnp.array_equal(a, b)) for a, b in zip(stats_d[:-2], stats[:-2]))
 
     check_frames(w)
     check_v0(w)
     check_decode(w)
     check_cond(wt, stats)
-    check_prior_path(wt, stats)
-    check_executor_h45(args.windows, w)
-    assert check_model(wt, stats, causal=True)
-    # Ablation: without the mask, earlier segments must see the later ones.
-    assert not check_model(wt, stats, causal=False)
+    check_executor(args.windows, w)
+    for handle_rfm, s in ((False, stats_d), (True, stats)):
+        check_prior_path(wt, s, handle_rfm)
+        check_executor_h45(w, handle_rfm)
+        assert check_model(wt, s, causal=True, handle_rfm=handle_rfm)
+        # Ablation: without the mask, earlier segments must see the later ones.
+        assert not check_model(wt, s, causal=False, handle_rfm=handle_rfm)
     print("all checks passed")
 
 

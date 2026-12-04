@@ -4,6 +4,7 @@ The config key "arch" picks H41 (JointRFM, default) or H45 (SegmentRFM, docs/h45
 Run from the repo root:
     uv run python scripts/train_joint.py --run checkpoints/h41_joint
     uv run python scripts/train_joint.py --config configs/tool_hang_h45.json --run checkpoints/h45
+    uv run python scripts/train_joint.py --config configs/tool_hang_h45.json --run checkpoints/h47_handle --handle-rfm
     uv run python scripts/train_joint.py --run checkpoints/h41_pilot --windows data/robomimic/datasets/tool_hang/ph/windows_K3_c2.50_g5_rest_pilot_joint.hdf5 \
         --steps 20000 --block-steps 500 --n-evals 20 --wandb disabled
     uv run python scripts/train_joint.py --run checkpoints/h41_joint --resume   # continue after a stop
@@ -48,7 +49,8 @@ def build(cfg, rngs):
         tuple: Flow module (joint or h45) and the network (JointRFM or SegmentRFM).
     """
     if cfg.get("arch", "h41") == "h45":
-        return h45, SegmentRFM(rngs, depth=cfg.get("depth", 8), dropout=cfg["dropout"], causal=cfg["causal"])
+        return h45, SegmentRFM(rngs, seg_dim=22 if cfg.get("handle_rfm", False) else 19, depth=cfg.get("depth", 8),
+                               dropout=cfg["dropout"], causal=cfg["causal"], film_y=cfg.get("film_y", True))
     return jt, JointRFM(rngs, dropout=cfg["dropout"])
 
 
@@ -142,6 +144,7 @@ def main():
         ap.add_argument("--" + k.replace("_", "-"), type=int, help=f"{k} (overrides the config)")
     for k in ("lr", "weight_decay", "dropout"):
         ap.add_argument("--" + k.replace("_", "-"), type=float, help=f"{k} (overrides the config)")
+    ap.add_argument("--handle-rfm", action="store_true", help="H45: world-frame handle RFM (overrides the config)")
     ap.add_argument("--resume", action="store_true", help="continue from <run>/resume.pkl with the saved config")
     ap.add_argument("--wandb", choices=["online", "offline", "disabled"], default="online")
     args = ap.parse_args()
@@ -158,6 +161,8 @@ def main():
         for k in ("steps", "block_steps", "n_evals", "depth", "lr", "weight_decay", "dropout"):
             if getattr(args, k) is not None:
                 cfg[k] = getattr(args, k)
+        if args.handle_rfm:
+            cfg["handle_rfm"] = True
     n_blocks = cfg["steps"] // cfg["block_steps"]
     blocks_per_eval = n_blocks // cfg["n_evals"]
     if n_blocks * cfg["block_steps"] != cfg["steps"] or blocks_per_eval * cfg["n_evals"] != n_blocks:
@@ -170,15 +175,17 @@ def main():
     demos = np.unique(w["demo"])
     val = demos[wl.val_demos(len(demos), cfg["val_ratio"], cfg["split_seed"])]
     tr_idx, va_idx = wl.split(w, val)
+    # The H45 handle mode fixes the target layout and the scales; stats.json then carries it.
+    hk = {"handle_rfm": cfg.get("handle_rfm", False)} if mod is h45 else {}
     if args.resume:
         stats, saved_val = wl.load_stats(run_dir / "stats.json", cls=mod.Stats)
         if not np.array_equal(saved_val, val):
             raise SystemExit("the validation demos differ from stats.json")
     else:
         run_dir.mkdir(parents=True, exist_ok=True)
-        wl.save_stats(run_dir / "stats.json", mod.fit_stats({k: v[tr_idx] for k, v in w.items()}), val)
+        wl.save_stats(run_dir / "stats.json", mod.fit_stats({k: v[tr_idx] for k, v in w.items()}, **hk), val)
         stats, _ = wl.load_stats(run_dir / "stats.json", cls=mod.Stats)
-    data = jax.device_put((mod.target_state(w), mod.make_cond(w, stats)))
+    data = jax.device_put((mod.target_state(w, **hk), mod.make_cond(w, stats)))
     probes = {"val": Probe(va_idx, cfg["bin_draws"], 1), "trainset": Probe(tr_idx, cfg["bin_draws"], 2)}
     sample_rows = {"val": probes["val"].rows[:cfg["sample_draws"]], "trainset": probes["trainset"].rows[:cfg["sample_draws"]]}
     if not args.resume:

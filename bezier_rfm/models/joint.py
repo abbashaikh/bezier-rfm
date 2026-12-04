@@ -102,10 +102,10 @@ class JointRFM(nnx.Module):
 
 
 class SegmentRFM(nnx.Module):
-    """H45 velocity network: one token per segment, causal self-attention, FiLM on (t, y_k, dy_k), cross-attention to 4 memory tokens."""
+    """H45 velocity network: one token per segment, causal self-attention, FiLM on t (or (t, y_k, dy_k)), cross-attention to 4 memory tokens."""
 
     def __init__(self, rngs, obs_dim=55, start_dim=19, seg_dim=19, out_dim=15, k=3, width=256, depth=8, heads=4,
-                 dropout=0.3, c_dim=64, causal=True):
+                 dropout=0.3, c_dim=64, causal=True, film_y=False):
         """Build the layers.
 
         Args:
@@ -121,16 +121,17 @@ class SegmentRFM(nnx.Module):
             dropout (float): Dropout rate.
             c_dim (int): FiLM condition width.
             causal (bool): Segment k attends only to segments 1..k.
+            film_y (bool): FiLM also sees (y_k, dy_k) per segment (H45/H46 runs); else flow time only.
         """
-        self.width, self.causal = width, causal
+        self.width, self.causal, self.film_y = width, causal, film_y
         self.seg_in = _linear(seg_dim, width, rngs)
         self.obs_in, self.start_in = _linear(obs_dim, width, rngs), _linear(start_dim, width, rngs)
         self.pos_emb = nnx.Param(_INIT(rngs.params(), (k, width)))
         self.cond_pos_emb = nnx.Param(_INIT(rngs.params(), (4, width)))
         # DP-T condition encoder for n_cond_layers = 0: Linear, Mish, Linear.
         self.cond1, self.cond2 = _linear(width, 4 * width, rngs), _linear(4 * width, width, rngs)
-        # FiLM condition of each segment from [posemb(t), y_k, dy_k], shared by all layers.
-        self.film1, self.film2 = _linear(width + 2, 128, rngs), _linear(128, c_dim, rngs)
+        # FiLM condition from posemb(t), plus [y_k, dy_k] per segment if film_y; shared by all layers.
+        self.film1, self.film2 = _linear(width + 2 * film_y, 128, rngs), _linear(128, c_dim, rngs)
         self.layers = nnx.List([DecoderLayer(width, heads, dropout, rngs, c_dim=c_dim) for _ in range(depth)])
         self.norm = nnx.LayerNorm(width, rngs=rngs)
         self.seg_head = _linear(width, out_dim, rngs)
@@ -140,8 +141,8 @@ class SegmentRFM(nnx.Module):
 
         Args:
             seg (jnp.ndarray): Segment features, shape (n, K, seg_dim).
-            y (jnp.ndarray): Normalized log-durations, shape (n, K).
-            dy (jnp.ndarray): Backward differences of y (dy_1 = 0), shape (n, K).
+            y (jnp.ndarray): Normalized log-durations, shape (n, K); used only if film_y.
+            dy (jnp.ndarray): Backward differences of y (dy_1 = 0), shape (n, K); used only if film_y.
             obs (jnp.ndarray): Normalized observations, shape (n, 2, obs_dim).
             start (jnp.ndarray): Normalized start token, shape (n, start_dim).
             t (jnp.ndarray): Flow times, shape (n,).
@@ -153,7 +154,10 @@ class SegmentRFM(nnx.Module):
         e_t = posemb_sincos(t, self.width)
         mem = jnp.concatenate([e_t[:, None], self.obs_in(obs), self.start_in(start)[:, None]], 1)
         mem = self.cond2(jax.nn.mish(self.cond1(mem + self.cond_pos_emb[...])))
-        c = jnp.concatenate([jnp.broadcast_to(e_t[:, None], (n, k, self.width)), y[..., None], dy[..., None]], -1)
+        if self.film_y:
+            c = jnp.concatenate([jnp.broadcast_to(e_t[:, None], (n, k, self.width)), y[..., None], dy[..., None]], -1)
+        else:
+            c = e_t[:, None]  # (n, 1, width), broadcast over the segments in DecoderLayer
         c = self.film2(jax.nn.silu(self.film1(c)))
         mask = nnx.make_causal_mask(jnp.ones((n, k))) if self.causal else None
         x = self.seg_in(seg) + self.pos_emb[...]
