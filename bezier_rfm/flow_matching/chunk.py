@@ -50,18 +50,19 @@ def haar(key, shape):
     ], -2)
 
 
-def sample_prior(key, n):
+def sample_prior(key, n, t_p=T_P):
     """Draw prior chunks: N(0, I) positions and gripper values, Haar rotations, independent per step.
 
     Args:
         key (jax.Array): PRNG key.
         n (int): Number of chunks.
+        t_p (int): Number of tokens per chunk.
 
     Returns:
         ChunkState: Prior chunks.
     """
     kp, kr, kg = jax.random.split(key, 3)
-    return ChunkState(jax.random.normal(kp, (n, T_P, 3)), haar(kr, (n, T_P)), jax.random.normal(kg, (n, T_P)))
+    return ChunkState(jax.random.normal(kp, (n, t_p, 3)), haar(kr, (n, t_p)), jax.random.normal(kg, (n, t_p)))
 
 
 def geodesic(x0, x1, t):
