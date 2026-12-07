@@ -46,13 +46,34 @@ def rule_h(actions, rule, c, h_min, lengths=None):
     return h if rule == "S" else error_knots(euclidean_proxy(actions), len(h), h_min, allow_short=True)
 
 
-def tail_actions(actions, c, h_min, lengths, k, grids):
+def uniform_grid(n, h_min, offset=None):
+    """Return uniform segment durations, start time, and terminal padding steps on the 20 Hz grid.
+
+    Args:
+        n (int): Number of action rows including start pose.
+        h_min (float): Fixed segment duration in s, must be a multiple of CONTROL_DT.
+        offset (float | None): Grid offset in segments, in [0, 1); None means 0.
+
+    Returns:
+        tuple: Segment durations h (K,), start time t0 (s), and terminal padding steps n_pad.
+    """
+    stride = int(round(h_min / CONTROL_DT))
+    if abs(stride * CONTROL_DT - h_min) > 1e-9 or stride < 1:
+        raise ValueError(f"uniform h_min={h_min} must be a positive multiple of {CONTROL_DT}")
+    start_step = 0 if offset is None else int(round(offset * stride))
+    n_pad = (-(n - 1 - start_step)) % stride
+    k = (n - 1 + n_pad - start_step) // stride
+    return np.full(k, stride * CONTROL_DT), start_step * CONTROL_DT, n_pad
+
+
+def tail_actions(actions, rule, c, h_min, lengths, k, grids):
     """Append the brake-and-hold tail with the shortest hold that leaves k knots at or after the last raw action on every grid.
 
     Args:
         actions (np.ndarray): Rest-start actions, row i at t = 0.05 i, shape (N + 1, 7).
+        rule (str): "S" or "U".
         c (float): Clock constant of S.
-        h_min (float): Shortest segment, s.
+        h_min (float): Shortest segment (S) or fixed segment (U), s.
         lengths (tuple | None): Lever lengths of speed_weight (m).
         k (int): Segments per window K.
         grids (int): Number of shifted grids.
@@ -65,9 +86,13 @@ def tail_actions(actions, c, h_min, lengths, k, grids):
     n_hold = 3 * k
     while True:
         aug, info = brake_and_hold(actions, n_hold)
-        # The last window start before t_end needs k knots at or after t_end; all grids share one clock and one hold.
-        w = speed_weight(aug, lengths=lengths)
-        if all(np.sum(grid_tau(w, c, g / grids, h_min) >= t_end - 1e-9) >= k for g in range(grids)):
+        if rule == "U":
+            ok = all(np.sum(t0 + np.cumsum(h) >= t_end - 1e-9) >= k for h, t0, _ in (uniform_grid(len(aug), h_min, g / grids) for g in range(grids)))
+        else:
+            # The last window start before t_end needs k knots at or after t_end; all grids share one clock and one hold.
+            w = speed_weight(aug, lengths=lengths)
+            ok = all(np.sum(grid_tau(w, c, g / grids, h_min) >= t_end - 1e-9) >= k for g in range(grids))
+        if ok:
             return aug, info
         n_hold += 3
 
@@ -126,14 +151,19 @@ def fit_job(job):
     n_real = len(actions) - 1
     tail_info = None
     if tail is not None:
-        actions, tail_info = tail_actions(actions, c, h_min, lengths, *tail)
+        actions, tail_info = tail_actions(actions, rule, c, h_min, lengths, *tail)
+    if rule == "U":
+        h, t0, n_pad = uniform_grid(len(actions), h_min, offset)
+        if n_pad:
+            actions = np.concatenate([actions, np.repeat(actions[-1:], n_pad, axis=0)])
     n = len(actions)
     p, r = actions[:, :3], Rotation.from_rotvec(actions[:, 3:6]).as_matrix()
-    if offset is None:
-        h, t0 = rule_h(actions, rule, c, h_min, lengths), 0.0
-    else:
-        tau = grid_tau(speed_weight(actions, lengths=lengths), c, offset, h_min)
-        h, t0 = np.diff(tau), tau[0]
+    if rule != "U":
+        if offset is None:
+            h, t0 = rule_h(actions, rule, c, h_min, lengths), 0.0
+        else:
+            tau = grid_tau(speed_weight(actions, lengths=lengths), c, offset, h_min)
+            h, t0 = np.diff(tau), tau[0]
     start = time.perf_counter()
     c0 = initialize(p, r, [], h, (len(h),), t0)
     t = CONTROL_DT * np.arange(n)
@@ -223,9 +253,9 @@ def main():
     parser.add_argument("--c", type=float, default=3.10)
     parser.add_argument("--h-min", type=float, default=0.15)
     parser.add_argument("--workers", type=int, default=10)
-    parser.add_argument("--rules", nargs="+", default=["S", "E"], choices=["S", "E"])
+    parser.add_argument("--rules", nargs="+", default=["S", "E"], choices=["S", "E", "U"])
     parser.add_argument("--tag", default="h26", help="Output files are bezier_<tag>_<rule>.hdf5")
-    parser.add_argument("--grids", type=int, default=0, help="S only: fit on this many shifted grids, offsets i / grids")
+    parser.add_argument("--grids", type=int, default=0, help="S or U only: fit on this many shifted grids, offsets i / grids")
     parser.add_argument("--out-dir", type=Path, help="With --grids: one file <demo>_g<i>.hdf5 per fit; existing files are skipped")
     parser.add_argument("--rest-start", type=Path, nargs="?", const=root / "low_dim_abs_q0start.hdf5",
                         help="Fit --actions (the raw absolute file) from a rest start; the start pose is actions[0, :6] of this file")
@@ -236,8 +266,8 @@ def main():
                         help="S (and E's matched K): lever lengths L (m), empty gripper then each held object, e.g. 0.01 0.165 0.10; default: linear speed only")
     parser.add_argument("--reg-weight", type=float, default=0.0, help="Weight of the endpoint-acceleration penalty of the fit")
     args = parser.parse_args()
-    if args.grids and args.rules != ["S"]:
-        parser.error("--grids needs --rules S")
+    if args.grids and args.rules not in (["S"], ["U"]):
+        parser.error("--grids needs --rules S or U")
     if args.rest_start is not None:
         if args.actions.resolve() == args.rest_start.resolve():
             parser.error("--rest-start needs the raw absolute file as --actions, not the start-pose file")
@@ -253,7 +283,7 @@ def main():
             parser.error("--grids needs --out-dir")
         args.out_dir.mkdir(parents=True, exist_ok=True)
         tail = (args.k, args.grids) if args.brake_tail else None
-        jobs = [(args.out_dir / f"{name}_g{i}.hdf5", str(args.actions), name, "S", args.c, args.h_min, i / args.grids, start, args.lengths, tail, args.reg_weight)
+        jobs = [(args.out_dir / f"{name}_g{i}.hdf5", str(args.actions), name, args.rules[0], args.c, args.h_min, i / args.grids, start, args.lengths, tail, args.reg_weight)
                 for name in args.demos for i in range(args.grids)]
         total = len(jobs)
         jobs = [job for job in jobs if not job[0].exists()]
