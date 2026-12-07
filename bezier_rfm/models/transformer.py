@@ -39,7 +39,7 @@ class DecoderLayer(nnx.Module):
             # Zero init: gamma = beta = 0, so the layer starts as the DP-T layer.
             self.film = nnx.Linear(c_dim, 6 * width, kernel_init=nnx.initializers.zeros, rngs=rngs)
 
-    def __call__(self, x, mem, c=None, mask=None):
+    def __call__(self, x, mem, c=None, mask=None, mem_mask=None):
         """Apply the layer.
 
         Args:
@@ -47,6 +47,7 @@ class DecoderLayer(nnx.Module):
             mem (jnp.ndarray): Conditioning tokens, shape (n, M, width).
             c (jnp.ndarray): Per-token FiLM condition, shape (n, L, c_dim); None without FiLM.
             mask (jnp.ndarray): Self-attention mask, shape (n, 1, L, L); None attends in both directions.
+            mem_mask (jnp.ndarray): Cross-attention mask, shape (n, 1, L, M); None attends to all memory tokens.
 
         Returns:
             jnp.ndarray: Action tokens, shape (n, L, width).
@@ -58,7 +59,7 @@ class DecoderLayer(nnx.Module):
             norm = lambda i, a: (1.0 + mod[2 * i]) * self.norms[i](a) + mod[2 * i + 1]
         h = norm(0, x)
         x = x + self.drops[0](self.self_attn(h, h, h, mask=mask))
-        x = x + self.drops[1](self.cross_attn(norm(1, x), mem, mem))
+        x = x + self.drops[1](self.cross_attn(norm(1, x), mem, mem, mask=mem_mask))
         h = self.drops[2](nnx.gelu(self.ff1(norm(2, x))))
         return x + self.drops[3](self.ff2(h))
 

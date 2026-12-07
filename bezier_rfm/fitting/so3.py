@@ -4,6 +4,8 @@ import jax.numpy as jnp
 
 # Below this squared angle (or squared sine), the maps use Taylor series.
 SMALL = 1e-8
+# Below this squared sine with a negative cosine (theta > pi - 0.01), log takes the axis from sym(R).
+NEAR_PI = 1e-4
 
 
 def hat(w):
@@ -50,7 +52,7 @@ def exp(w):
 
 
 def log(r):
-    """Map a rotation matrix with angle below pi to its rotation vector.
+    """Map a rotation matrix to its rotation vector, with angle in [0, pi].
 
     Args:
         r (jnp.ndarray): Rotation matrix, shape (3, 3).
@@ -64,7 +66,17 @@ def log(r):
     s2 = w @ w
     # A small sine also occurs near theta = pi (c < 0), where the series below is wrong.
     small = (s2 < SMALL) & (c > 0.0)
-    s = jnp.sqrt(jnp.where(small, 1.0, s2))
+    # Near theta = pi (theta > pi - 0.01), w loses the axis to rounding.
+    near_pi = (s2 < NEAR_PI) & (c < 0.0)
+    s = jnp.sqrt(jnp.where(small | near_pi, 1.0, s2))
     # Near theta = 0, theta / sin(theta) = arcsin(s) / s.
     factor = jnp.where(small, 1.0 + s2 / 6.0 + 3.0 * s2**2 / 40.0, jnp.arctan2(s, c) / s)
-    return factor * w
+    # Near theta = pi, the axis is the largest column of sym(R) - c I = (1 - c) u u^T, with the sign of w.
+    m = 0.5 * (r + r.T) - c * jnp.eye(3)
+    col2 = jnp.sum(m * m, axis=0)
+    i = jnp.argmax(col2)
+    # Double where: at R = I, m = 0 and s2 = 0, and the unused branch must not see either (NaN gradients).
+    u = m[:, i] / jnp.sqrt(jnp.where(near_pi, col2[i], 1.0))
+    s_pi = jnp.sqrt(jnp.where(near_pi, s2, 1.0))
+    sign = jnp.where(u @ w < 0.0, -1.0, 1.0)
+    return jnp.where(near_pi, sign * jnp.arctan2(s_pi, c) * u, factor * w)
