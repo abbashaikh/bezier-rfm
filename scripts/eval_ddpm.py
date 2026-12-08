@@ -4,6 +4,7 @@ Run from the repo root, next to scripts/train_ddpm.py (same --run):
     uv run python scripts/eval_ddpm.py --run checkpoints/h51 --watch            # each new checkpoint until the last
     uv run python scripts/eval_ddpm.py --run checkpoints/h51 --steps 1900000    # one checkpoint
     uv run python scripts/eval_ddpm.py --run checkpoints/h51 --ddim-steps 10 --wandb disabled   # DDIM, to eval_ddim10.jsonl
+    uv run python scripts/eval_ddpm.py --run checkpoints/h51 --ddim-steps 10 --max-steps 1000 --wandb disabled   # to eval_ddim10_steps1000.jsonl
     uv run python scripts/eval_ddpm.py --run checkpoints/h51 --summary          # Best and Last-10 of the saved results
 The W&B key comes only from the WANDB_API_KEY environment variable.
 """
@@ -127,13 +128,16 @@ def main():
     args = ap.parse_args()
     run_dir = Path(args.run)
     cfg = json.loads((run_dir / "config.json").read_text())
-    out_file = run_dir / ("eval.jsonl" if args.ddim_steps is None else f"eval_ddim{args.ddim_steps}.jsonl")
+    name = "eval" if args.ddim_steps is None else f"eval_ddim{args.ddim_steps}"
+    out_file = run_dir / (name + ("" if args.max_steps == 700 else f"_steps{args.max_steps}") + ".jsonl")
     if args.summary:
         summary(out_file)
         return
     if args.ddim_steps is not None and args.wandb != "disabled":
         # The W&B keys have no sampler, so DDIM results would overwrite the DDPM curves of the training run.
         ap.error("--ddim-steps needs --wandb disabled")
+    if args.max_steps != 700 and args.wandb != "disabled":
+        ap.error("--max-steps other than 700 needs --wandb disabled")
     stats, _ = wl.load_stats(run_dir / "stats.json", cls=ChunkStats)
     sched = ddpm.make_schedule(cfg["num_train_timesteps"])
     sampler = f"ddim{args.ddim_steps}" if args.ddim_steps else f"ddpm{cfg['num_train_timesteps']}"
@@ -153,6 +157,7 @@ def main():
             r = evaluate(saved[step], model, stats, sched, args, env_args, args.ddim_steps)
             r["step"] = step
             r["sampler"] = sampler
+            r["max_steps"] = args.max_steps
             with open(out_file, "a") as f:
                 f.write(json.dumps(r) + "\n")
             done.add(step)

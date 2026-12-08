@@ -131,6 +131,9 @@ def main():
     tr_dev = jnp.asarray(tr_idx)
     x1_all, obs_all = data
 
+    # Weights of the [pos, rot, grip] term MSEs; runs without the key keep chunk.WEIGHTS.
+    weights = np.asarray(cfg.get("loss_weights", chunk.WEIGHTS), np.float32)
+
     def loss_fn(m, key):
         ki, k0, kt = jax.random.split(key, 3)
         # Batch indices are drawn inside the scan from the training chunks on the device.
@@ -139,7 +142,7 @@ def main():
         terms, theta = chunk.loss(m, x0, wl.take(x1_all, idx), jax.random.uniform(kt, (cfg["batch"],)), obs_all[idx])
         terms = terms.mean(0)
         aux = jnp.concatenate([terms, jnp.stack([theta.max(), jnp.mean(theta > np.pi - 1e-2)])])
-        return terms @ chunk.WEIGHTS, aux
+        return terms @ weights, aux
 
     _, carry, run_block, schedule = make_block(
         model, loss_fn, cfg["steps"], cfg["lr"], cfg["warmup"], tuple(cfg["betas"]), cfg["weight_decay"],

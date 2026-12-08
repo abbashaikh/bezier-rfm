@@ -8,6 +8,12 @@ Two-stage policy (H39): --run is the Stage 1 run, --timing-run the Stage 2 run.
 Joint RFM policy (H41): --joint, --run is the joint run.
     uv run python scripts/failure_analysis.py --joint --run checkpoints/h41_joint --step 1900000 \
         --out docs/tool_hang/h41/h41_joint_1900000.npz
+Dense-chunk RFM policy (H50): --chunk, --run is the chunk run.
+    uv run python scripts/failure_analysis.py --chunk --run checkpoints/h50 --step 1900000 --n-test 50 \
+        --demos-file data/robomimic/datasets/tool_hang/ph/low_dim_abs.hdf5 --out docs/tool_hang/h50/h50_1900000.npz
+Dense-chunk DDPM policy (H51): --ddpm, --run is the DDPM run; --ddim-steps N samples with DDIM.
+    uv run python scripts/failure_analysis.py --ddpm --ddim-steps 10 --run checkpoints/dp-t --step 1900000 --n-test 50 \
+        --demos-file data/robomimic/datasets/tool_hang/ph/low_dim_abs.hdf5 --out docs/tool_hang/h53/dpt_ddim10_1900000.npz
 """
 
 import argparse
@@ -21,12 +27,17 @@ from flax import nnx
 
 from bezier_rfm.datasets import window_loader as wl
 from bezier_rfm.eval.rollout import rollout
+from bezier_rfm.diffusion import ddpm
+from bezier_rfm.flow_matching import chunk
 from bezier_rfm.flow_matching import two_stage as ts
+from bezier_rfm.models.chunk_transformer import ChunkTransformer
 from bezier_rfm.models.transformer import SplineTransformer
 from bezier_rfm.models.two_stage import PoseRFM, TimingGripperNet
 from bezier_rfm.policy.executor import Executor
 from bezier_rfm.policy.joint_executor import JointExecutor
 from bezier_rfm.training import load_params
+import eval_chunk as ec
+import eval_ddpm as ed
 import eval_joint as ej
 import eval_two_stage as ets
 from eval import ROOT, make_policy
@@ -50,7 +61,9 @@ def save_episodes(path, jobs, results, meta):
               "kind": np.array([j["kind"] for j in jobs]), "success": np.array([r["success"] for r in results]),
               "first": np.array([-1 if r["first_success_step"] is None else r["first_success_step"] for r in results])}
     for i, r in enumerate(results):
-        for k in ("actions", "achieved_pos", "achieved_rot", "obs", "phases", "call_steps"):
+        for k in ("actions", "achieved_pos", "achieved_rot", "obs", "phases", "call_steps", "chunks"):
+            if k not in r:
+                continue
             arrays[f"{i}/{k}"] = r[k]
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(path, **arrays)
@@ -75,6 +88,9 @@ def main():
     ap.add_argument("--nfe", type=int, default=10, help="sampler steps (two-stage Stage 1 and joint)")
     ap.add_argument("--q", type=float, default=0.5, help="duration quantile (two-stage only)")
     ap.add_argument("--joint", action="store_true", help="--run is a joint RFM run (plan.md 12)")
+    ap.add_argument("--chunk", action="store_true", help="--run is a dense-chunk RFM run (H50)")
+    ap.add_argument("--ddpm", action="store_true", help="--run is a dense-chunk DDPM run (H51)")
+    ap.add_argument("--ddim-steps", type=int, help="DDIM steps (--ddpm only; default: DDPM over all K steps)")
     args = ap.parse_args()
     run_dir = Path(args.run)
     cfg = json.loads((run_dir / "config.json").read_text())
@@ -87,6 +103,21 @@ def main():
         rest_start = cfg["rest_start"]
         executor_cls = JointExecutor
         policy, _ = ej.make_policy(model, stats, args.nfe, jax.random.PRNGKey(args.seed))
+    elif args.chunk:
+        stats, _ = wl.load_stats(run_dir / "stats.json", cls=chunk.ChunkStats)
+        model = ChunkTransformer(nnx.Rngs(params=0, dropout=0), dropout=cfg["dropout"])
+        load_params(model, run_dir / f"ema_{args.step:07d}.pkl")
+        model.eval()
+        executor_cls = ec.ChunkExecutor
+        policy, _ = ec.make_policy(model, stats, args.nfe, jax.random.PRNGKey(args.seed))
+    elif args.ddpm:
+        stats, _ = wl.load_stats(run_dir / "stats.json", cls=chunk.ChunkStats)
+        model = ChunkTransformer(nnx.Rngs(params=0, dropout=0), tok_out=10, dropout=cfg["dropout"], time_emb="dp")
+        load_params(model, run_dir / f"ema_{args.step:07d}.pkl")
+        model.eval()
+        executor_cls = ec.ChunkExecutor
+        sched = ddpm.make_schedule(cfg["num_train_timesteps"])
+        policy, _ = ed.make_policy(model, stats, sched, args.ddim_steps, jax.random.PRNGKey(args.seed))
     elif args.timing_run is None:
         stats, _ = wl.load_stats(run_dir / "stats.json")
         model = SplineTransformer(nnx.Rngs(params=0, dropout=0), dropout=cfg["dropout"])
@@ -112,9 +143,23 @@ def main():
         policy, _ = ets.make_policy(pose_model, timing_model, stats, args.nfe, args.q, jax.random.PRNGKey(args.seed))
     jobs = [{"demo": args.test_seed + i, "kind": "test"} for i in range(args.n_test)]
     jobs += [{"demo": f"demo_{i}", "kind": "train"} for i in range(args.n_train)]
+    chunks = {}
+    if args.chunk or args.ddpm:
+        inner = policy
+
+        def policy(requests):
+            # Keep every full predicted chunk; padding repeats the last request, so the first entry per key is the real one.
+            out = inner(requests)
+            for r, w in zip(requests, out):
+                chunks.setdefault((str(r["demo"]), r["call"]), w["actions"])
+            return out
+
     results = rollout(env_args, str(args.source), jobs, policy, n_envs=args.n_envs, batch_size=args.n_envs,
                       max_steps=args.max_steps, stop_on_success=True, m=args.m, rest_start=rest_start,
                       executor_cls=executor_cls)
+    if chunks:
+        for j, r in zip(jobs, results):
+            r["chunks"] = np.stack([chunks[(str(j["demo"]), c)] for c in range(r["calls"])])
     out = args.out or Path("docs/tool_hang/h33") / f"{run_dir.name}_{args.step}.npz"
     save_episodes(out, jobs, results, {**vars(args), "source": str(args.source), "demos_file": str(args.demos_file),
                                        "out": str(out), "phases": PHASES, "rest_start": rest_start})
