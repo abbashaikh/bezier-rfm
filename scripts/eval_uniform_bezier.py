@@ -5,6 +5,7 @@ Run from the repo root, next to scripts/train_uniform_bezier.py (same --run):
     uv run python scripts/eval_uniform_bezier.py --run checkpoints/h52 --watch            # each new checkpoint until the last
     uv run python scripts/eval_uniform_bezier.py --run checkpoints/h52 --steps 1900000    # one checkpoint
     uv run python scripts/eval_uniform_bezier.py --run checkpoints/h52 --nfe 20 --wandb disabled   # NFE sweep, to eval_nfe20.jsonl
+    uv run python scripts/eval_uniform_bezier.py --run checkpoints/h52 --max-steps 1000 --wandb disabled   # to eval_steps1000.jsonl
     uv run python scripts/eval_uniform_bezier.py --run checkpoints/h52 --summary          # Best and Last-10 of the saved results
     uv run python scripts/eval_uniform_bezier.py --oracle 0                               # replay the demo_0 g0 fit tokens (Stage 3 check)
 The W&B key comes only from the WANDB_API_KEY environment variable.
@@ -391,13 +392,16 @@ def main():
     run_dir = Path(args.run)
     cfg = json.loads((run_dir / "config.json").read_text())
     nfe = args.nfe or cfg["nfe"]
-    out_file = run_dir / ("eval.jsonl" if nfe == cfg["nfe"] else f"eval_nfe{nfe}.jsonl")
+    name = "eval" if nfe == cfg["nfe"] else f"eval_nfe{nfe}"
+    out_file = run_dir / (name + ("" if args.max_steps == 700 else f"_steps{args.max_steps}") + ".jsonl")
     if args.summary:
         summary(out_file)
         return
     if nfe != cfg["nfe"] and args.wandb != "disabled":
         # The W&B keys have no NFE, so another NFE would overwrite the curves of the training run.
         ap.error("--nfe other than the config's needs --wandb disabled")
+    if args.max_steps != 700 and args.wandb != "disabled":
+        ap.error("--max-steps other than 700 needs --wandb disabled")
     stats, _ = wl.load_stats(run_dir / "stats.json", cls=chunk.ChunkStats)
     model = ChunkTransformer(nnx.Rngs(params=0, dropout=0), t_p=cfg["t_p"], dropout=cfg["dropout"])
     done = set()
@@ -413,6 +417,7 @@ def main():
             r = evaluate(saved[step], model, stats, args, env_args, nfe)
             r["step"] = step
             r["nfe"] = nfe
+            r["max_steps"] = args.max_steps
             with open(out_file, "a") as f:
                 f.write(json.dumps(r) + "\n")
             done.add(step)
