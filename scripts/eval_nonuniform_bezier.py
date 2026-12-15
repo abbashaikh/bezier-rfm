@@ -7,6 +7,9 @@ Run from the repo root, next to scripts/train_nonuniform_bezier.py (same --run):
     uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/h56 --max-steps 1000 --wandb disabled   # to eval_steps1000.jsonl
     uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/h56 --summary          # Best and Last-10 of the saved results
     uv run python scripts/eval_nonuniform_bezier.py --oracle 0                               # replay the demo_0 fit tokens (Stage 1b)
+Runaway diagnosis on one checkpoint (per-step and per-call record in <results stem>_<step>.npz), uncapped and capped:
+    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier --steps 1748000 --max-steps 1000 --n-test 200 --save-calls --wandb disabled
+    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier --steps 1748000 --max-steps 1000 --n-test 200 --save-calls --max-exec 8 --wandb disabled
 The W&B key comes only from the WANDB_API_KEY environment variable.
 """
 
@@ -93,7 +96,7 @@ class NonUniformBezierExecutor:
 decode_jit = jax.jit(nb.decode_steps)
 
 
-def window_actions(pos, rot, grip, tau, stats):
+def window_actions(pos, rot, grip, tau, stats, cap=nb.MAX_STEPS):
     """Plan and decode the executed commands of each window.
 
     Args:
@@ -102,18 +105,41 @@ def window_actions(pos, rot, grip, tau, stats):
         grip (np.ndarray): Gripper tokens, shape (n, T_P).
         tau (np.ndarray): tau in s, shape (n, T_P).
         stats (NonUniformStats): Scales.
+        cap (int): Most executed steps per window.
 
     Returns:
-        tuple: Per window actions (n_i, 7) (list), tau0 (n,), durations h (n, K), raw durations (n, K).
+        tuple: Per window actions (n_i, 7) (list), tau0 (n,), durations h (n, K), raw durations (n, K), planned steps (n,).
     """
     tau0, h, n, raw = nb.plan_steps(tau)
     p, r = jax.device_get(decode_jit(jnp.asarray(pos, jnp.float32), jnp.asarray(rot, jnp.float32), h, tau0))
     g = nb.decode_grip(grip, h, tau0)
     act = chunk.to_actions(chunk.ChunkState(p, r, np.where(g > 0.0, 1.0, -1.0)), stats)
-    return [a[:k] for a, k in zip(act, n)], tau0, h, raw
+    return [a[:k] for a, k in zip(act, np.minimum(n, cap))], tau0, h, raw, n
 
 
-def make_policy(model, stats, nfe, key, log):
+def log_entry(pos, rot, grip, h, tau0, raw, tau, n_plan, cap, stats):
+    """Build the log record of one executed chunk.
+
+    Args:
+        pos (np.ndarray): Normalized token positions, shape (T_P, 3).
+        rot (np.ndarray): Token rotations, shape (T_P, 3, 3).
+        grip (np.ndarray): Gripper tokens, shape (T_P,).
+        h (np.ndarray): Durations after the floor, shape (K,).
+        tau0 (float): Spline start time, s.
+        raw (np.ndarray): Durations before the floor, shape (K,).
+        tau (np.ndarray): tau in s, shape (T_P,).
+        n_plan (int): Planned steps.
+        cap (int): Most executed steps per window.
+        stats (NonUniformStats): Scales.
+
+    Returns:
+        tuple: (pos (T_P, 3) in m, rot, grip, h, tau0, raw, tau, planned steps, executed steps).
+    """
+    return (to_metres(pos, stats), np.asarray(rot, np.float64), np.asarray(grip, np.float64), h, tau0, raw,
+            np.asarray(tau, np.float64), int(n_plan), int(min(n_plan, cap)))
+
+
+def make_policy(model, stats, nfe, key, log, cap=nb.MAX_STEPS):
     """Build the rollout policy: one sampled chunk per request, plus a log of inference times.
 
     Args:
@@ -121,7 +147,8 @@ def make_policy(model, stats, nfe, key, log):
         stats (NonUniformStats): Scales from stats.json.
         nfe (int): Sampler steps.
         key (jax.Array): PRNG key of the prior draws.
-        log (dict): Filled per (demo, call) with the executed chunk: pos (T_P, 3) in m, rot, grip, h (K,), tau0, raw h (K,).
+        log (dict): Filled per (demo, call) with the log_entry record of the executed chunk.
+        cap (int): Most executed steps per call.
 
     Returns:
         tuple: policy(requests) -> list of {"actions": (n_i, 7)}, and the list of call times in s.
@@ -136,13 +163,14 @@ def make_policy(model, stats, nfe, key, log):
         obs = jnp.asarray(np.stack([r["obs"] for r in requests]), jnp.float32)
         t0 = time.perf_counter()
         x = jax.device_get(run(model, obs, jax.random.fold_in(key, calls[0])))
-        actions, tau0, h, raw = window_actions(x.pos, x.rot, x.grip, nb.unnormalize_tau(x.tau, stats), stats)
+        tau = nb.unnormalize_tau(x.tau, stats)
+        actions, tau0, h, raw, n = window_actions(x.pos, x.rot, x.grip, tau, stats, cap)
         times.append(time.perf_counter() - t0)
         calls[0] += 1
         for i, r in enumerate(requests):
             # Padded requests repeat the last one; keep the first, executed, sample.
-            log.setdefault((r["demo"], r["call"]), (to_metres(x.pos[i], stats), np.asarray(x.rot[i], np.float64),
-                                                    np.asarray(x.grip[i], np.float64), h[i], tau0[i], raw[i]))
+            log.setdefault((r["demo"], r["call"]),
+                           log_entry(x.pos[i], x.rot[i], x.grip[i], h[i], tau0[i], raw[i], tau[i], n[i], cap, stats))
         return [{"actions": a} for a in actions]
 
     return policy, times
@@ -165,7 +193,7 @@ def continuity(chunks, call_steps, bucket=512):
     """Measure the C0 and C1 gaps between consecutive chunks of each episode, both evaluated at the replan time.
 
     Args:
-        chunks (list): Per episode, per call (pos (T_P, 3) in m, rot, grip, h (K,), tau0, raw h), in call order.
+        chunks (list): Per episode, per call the log_entry record, in call order.
         call_steps (list): Per episode, step k of each call, shape (calls,).
         bucket (int): Boundaries are padded to a multiple of this, so the jitted evaluation compiles rarely.
 
@@ -208,7 +236,8 @@ def diagnostics(jobs, results, log):
         log (dict): Executed chunks keyed by (demo, call).
 
     Returns:
-        tuple: Scalar results (dict) and per-episode results (list of dict).
+        tuple: Scalar results (dict), per-episode results (list of dict), and per episode the chunks (list) and
+            boundary gaps (list of (calls - 1, 4)).
     """
     gaps = [tracking_gap(r) for r in results]
     chunks = [[log[(j["demo"], c)] for c in range(r["calls"])] for j, r in zip(jobs, results)]
@@ -218,8 +247,20 @@ def diagnostics(jobs, results, log):
     lin, ang = np.concatenate([j[0] for j in jerks]), np.concatenate([j[1] for j in jerks])
     h = np.concatenate([np.stack([x[3] for x in ch]) for ch in chunks])
     raw = np.concatenate([np.stack([x[5] for x in ch]) for ch in chunks])
+    n_plan = np.concatenate([[x[7] for x in ch] for ch in chunks])
+    n_exec = np.concatenate([[x[8] for x in ch] for ch in chunks])
     steps = np.concatenate([np.diff(np.r_[r["call_steps"], r["steps"]]) for r in results])
+    test_fail = [not r["success"] and j["kind"] == "test" for j, r in zip(jobs, results)]
     out = {
+        "rollout/capped_calls": int(np.sum(n_plan > n_exec)),
+        "rollout/capped_frac": float(np.mean(n_plan > n_exec)),
+        "rollout/planned_steps_mean": float(n_plan.mean()),
+        "rollout/h_raw_min": float(raw.min()),
+        "rollout/h_raw_max": float(raw.max()),
+        "rollout/h_min": float(h.min()),
+        "rollout/h_max": float(h.max()),
+        "rollout/runaway_test": int(sum(f and g[0].max() > 100.0 for f, g in zip(test_fail, gaps))),
+        "rollout/runaway_rot_test": int(sum(f and g[1].max() > 30.0 for f, g in zip(test_fail, gaps))),
         "rollout/gap_pos_mm_mean": float(np.mean([g[0].mean() for g in gaps])),
         "rollout/gap_pos_mm_max": float(max(g[0].max() for g in gaps)),
         "rollout/gap_rot_deg_mean": float(np.mean([g[1].mean() for g in gaps])),
@@ -236,12 +277,53 @@ def diagnostics(jobs, results, log):
         out[f"rollout/{name}_p95"] = float(np.percentile(c[:, i], 95)) if len(c) else 0.0
     eps = [{"gap_pos_mm_max": float(g[0].max()), "gap_rot_deg_max": float(g[1].max()),
             "c0_pos_mm_max": float(k[:, 0].max()) if len(k) else 0.0, "c1_lin_max": float(k[:, 2].max()) if len(k) else 0.0,
-            "jerk_pos_p95": float(np.percentile(jk[0], 95)), "jerk_rot_p95": float(np.percentile(jk[1], 95))}
-           for g, k, jk in zip(gaps, cont, jerks)]
-    return out, eps
+            "jerk_pos_p95": float(np.percentile(jk[0], 95)), "jerk_rot_p95": float(np.percentile(jk[1], 95)),
+            "capped_calls": int(sum(x[7] > x[8] for x in ch))}
+           for g, k, jk, ch in zip(gaps, cont, jerks, chunks)]
+    return out, eps, chunks, cont
 
 
-def evaluate(path, model, stats, args, env_args, nfe):
+def save_calls(path, jobs, results, chunks, cont):
+    """Write the per-step and per-call record of every episode to one npz file.
+
+    Args:
+        path (Path): Output .npz file.
+        jobs (list): Episode dicts with demo and kind.
+        results (list): Rollout results, in job order.
+        chunks (list): Per episode, per call the log_entry record.
+        cont (list): Per episode, boundary gaps (calls - 1, 4).
+    """
+    step_rows, call_rows = [], []
+    for e, (r, ch, k) in enumerate(zip(results, chunks, cont)):
+        g_pos, g_rot = tracking_gap(r)
+        n = len(r["actions"])
+        step_rows.append({"ep": np.full(n, e), "k": np.arange(n), "action": r["actions"],
+                          "achieved_pos": r["achieved_pos"][:n],
+                          "achieved_rotvec": Rotation.from_matrix(r["achieved_rot"][:n]).as_rotvec(),
+                          "gap_pos_mm": g_pos, "gap_rot_deg": g_rot, "phases": r["phases"][:n]})
+        nc = len(ch)
+        call_rows.append({
+            "ep": np.full(nc, e), "call": np.arange(nc), "k": r["call_steps"],
+            "tau": np.stack([x[6] for x in ch]), "h": np.stack([x[3] for x in ch]), "h_raw": np.stack([x[5] for x in ch]),
+            "tau0": np.array([x[4] for x in ch]), "n_plan": np.array([x[7] for x in ch]),
+            "n_exec": np.array([x[8] for x in ch]), "tok_pos": np.stack([x[0] for x in ch]),
+            "tok_rotvec": Rotation.from_matrix(np.stack([x[1] for x in ch]).reshape(-1, 3, 3)).as_rotvec().reshape(nc, -1, 3),
+            "tok_grip": np.stack([x[2] for x in ch]),
+            # Gaps at the boundary into this call (C0 mm, deg; C1 m/s, rad/s); NaN for the first call.
+            "boundary": np.concatenate([np.full((1, 4), np.nan), k]) if nc else np.zeros((0, 4))})
+    cat = lambda rows, key: np.concatenate([d[key] for d in rows])
+    np.savez_compressed(
+        path,
+        ep_start=np.array([str(j["demo"]) for j in jobs]), ep_kind=np.array([j["kind"] for j in jobs]),
+        ep_success=np.array([r["success"] for r in results]),
+        ep_first=np.array([-1 if r["first_success_step"] is None else r["first_success_step"] for r in results]),
+        ep_steps=np.array([r["steps"] for r in results]),
+        **{f"step_{key}": cat(step_rows, key) for key in step_rows[0]},
+        **{f"call_{key}": cat(call_rows, key) for key in call_rows[0]})
+    print(f"wrote {path}", flush=True)
+
+
+def evaluate(path, model, stats, args, env_args, nfe, calls_path=None):
     """Run all test and training-start episodes for one checkpoint.
 
     Args:
@@ -251,6 +333,7 @@ def evaluate(path, model, stats, args, env_args, nfe):
         args (Namespace): Command-line arguments.
         env_args (str): Environment metadata (absolute OSC controller).
         nfe (int): Sampler steps.
+        calls_path (Path): If given, the per-step and per-call record is written there (save_calls).
 
     Returns:
         dict: Scalar results of the checkpoint.
@@ -258,13 +341,15 @@ def evaluate(path, model, stats, args, env_args, nfe):
     load_params(model, path)
     model.eval()
     log = {}
-    policy, times = make_policy(model, stats, nfe, jax.random.PRNGKey(args.seed), log)
+    policy, times = make_policy(model, stats, nfe, jax.random.PRNGKey(args.seed), log, args.max_exec)
     jobs = [{"demo": args.test_seed + i, "kind": "test"} for i in range(args.n_test)]
     jobs += [{"demo": f"demo_{i}", "kind": "train"} for i in range(args.n_train)]
     t0 = time.time()
     results = rollout(env_args, str(args.source), jobs, policy, n_envs=args.n_envs, batch_size=args.n_envs,
                       max_steps=args.max_steps, stop_on_success=True, executor_cls=NonUniformBezierExecutor)
-    diag, eps = diagnostics(jobs, results, log)
+    diag, eps, chunks, cont = diagnostics(jobs, results, log)
+    if calls_path is not None:
+        save_calls(calls_path, jobs, results, chunks, cont)
     test = [r["success"] for j, r in zip(jobs, results) if j["kind"] == "test"]
     train = [r["success"] for j, r in zip(jobs, results) if j["kind"] == "train"]
     # The first call of a process includes compilation.
@@ -310,16 +395,16 @@ def oracle(args, cfg, env_args):
     def policy(requests):
         # Call at step k uses window row t = k of this demo.
         t = np.array([r["step"] for r in requests])
-        actions, tau0, hh, raw = window_actions(wn["pos"][t], wn["rot"][t], wn["grip"][t], tau[t], stats)
+        actions, tau0, hh, raw, n = window_actions(wn["pos"][t], wn["rot"][t], wn["grip"][t], tau[t], stats)
         for i, r in enumerate(requests):
-            log.setdefault((r["demo"], r["call"]), (to_metres(wn["pos"][t[i]], stats), wn["rot"][t[i]].astype(np.float64),
-                                                    wn["grip"][t[i]].astype(np.float64), hh[i], tau0[i], raw[i]))
+            log.setdefault((r["demo"], r["call"]), log_entry(wn["pos"][t[i]], wn["rot"][t[i]], wn["grip"][t[i]], hh[i],
+                                                             tau0[i], raw[i], tau[t[i]], n[i], nb.MAX_STEPS, stats))
         return [{"actions": a} for a in actions]
 
     jobs = [{"demo": f"demo_{d}", "kind": "train"}]
     res = rollout(env_args, str(args.source), jobs, policy, n_envs=1, batch_size=1, max_steps=n_real,
                   executor_cls=NonUniformBezierExecutor)
-    diag, _ = diagnostics(jobs, res, log)
+    diag, _, _, _ = diagnostics(jobs, res, log)
     a = res[0]["actions"][:n_real]
     e_pos = np.abs(a[:, :3] - fit_actions[:n_real, :3]).max()
     e_rot = (Rotation.from_rotvec(a[:, 3:6]).inv() * Rotation.from_rotvec(fit_actions[:n_real, 3:6])).magnitude().max()
@@ -359,7 +444,13 @@ def main():
     ap.add_argument("--config", default="configs/tool_hang_nonuniform_bezier.json", help="data paths for --oracle")
     ap.add_argument("--fits-dir", help="fit directory for --oracle (overrides the config)")
     ap.add_argument("--tol", type=float, default=1e-6, help="--oracle tolerance")
+    ap.add_argument("--max-exec", type=int, default=nb.MAX_STEPS,
+                    help=f"most executed steps per call (default {nb.MAX_STEPS}: no extra cap); results go to *_cap<N>.jsonl")
+    ap.add_argument("--save-calls", action="store_true",
+                    help="write the per-step and per-call record of each checkpoint to <results stem>_<step>.npz")
     args = ap.parse_args()
+    if not 1 <= args.max_exec <= nb.MAX_STEPS:
+        ap.error(f"--max-exec must be in 1 .. {nb.MAX_STEPS}")
     with h5py.File(args.demos_file, "r") as d:
         env_args = d["data"].attrs["env_args"]
     if args.oracle is not None:
@@ -370,15 +461,20 @@ def main():
     cfg = json.loads((run_dir / "config.json").read_text())
     nfe = args.nfe or cfg["nfe"]
     name = "eval" if nfe == cfg["nfe"] else f"eval_nfe{nfe}"
-    out_file = run_dir / (name + ("" if args.max_steps == 700 else f"_steps{args.max_steps}") + ".jsonl")
+    # Settings that change the results get their own file, so they never mix with (or are skipped by) the default runs.
+    name += "" if args.max_steps == 700 else f"_steps{args.max_steps}"
+    name += "" if args.max_exec == nb.MAX_STEPS else f"_cap{args.max_exec}"
+    name += "" if args.n_test == 50 else f"_n{args.n_test}"
+    name += "_calls" if args.save_calls else ""
+    out_file = run_dir / (name + ".jsonl")
     if args.summary:
         summary(out_file)
         return
     if nfe != cfg["nfe"] and args.wandb != "disabled":
         # The W&B keys have no NFE, so another NFE would overwrite the curves of the training run.
         ap.error("--nfe other than the config's needs --wandb disabled")
-    if args.max_steps != 700 and args.wandb != "disabled":
-        ap.error("--max-steps other than 700 needs --wandb disabled")
+    if name != "eval" and args.wandb != "disabled":
+        ap.error("--max-steps other than 700, --max-exec, --n-test other than 50 and --save-calls need --wandb disabled")
     stats, _ = wl.load_stats(run_dir / "stats.json", cls=nub.NonUniformStats)
     model = ChunkTransformer(nnx.Rngs(params=0, dropout=0), tok_in=11, tok_out=8, t_p=cfg["t_p"], dropout=cfg["dropout"])
     done = set()
@@ -391,7 +487,8 @@ def main():
         saved = {int(re.findall(r"\d+", p.name)[0]): p for p in run_dir.glob("ema_*.pkl")}
         todo = sorted(s for s in saved if s not in done and (not args.steps or s in args.steps))
         for step in todo:
-            r = evaluate(saved[step], model, stats, args, env_args, nfe)
+            calls_path = run_dir / f"{name}_{step:07d}.npz" if args.save_calls else None
+            r = evaluate(saved[step], model, stats, args, env_args, nfe, calls_path)
             r["step"] = step
             r["nfe"] = nfe
             r["max_steps"] = args.max_steps
@@ -403,7 +500,10 @@ def main():
                   f"{r['rollout/gap_rot_deg_mean']:.2f} deg | C0 p95 {r['rollout/c0_pos_mm_p95']:.2f} mm "
                   f"{r['rollout/c0_rot_deg_p95']:.2f} deg C1 p95 {r['rollout/c1_lin_p95']:.3f} m/s {r['rollout/c1_ang_p95']:.3f} rad/s "
                   f"| jerk p95 {r['rollout/jerk_pos_p95']:.1f} m/s^3 {r['rollout/jerk_rot_p95']:.1f} rad/s^3 "
-                  f"| {r['rollout/steps_per_call_mean']:.2f} steps/call, h floor {r['rollout/h_floor_frac']:.3f} "
+                  f"| {r['rollout/steps_per_call_mean']:.2f} steps/call ({r['rollout/planned_steps_mean']:.2f} planned), "
+                  f"capped {r['rollout/capped_calls']} calls ({r['rollout/capped_frac']:.3f}), "
+                  f"h raw [{r['rollout/h_raw_min']:.3f}, {r['rollout/h_raw_max']:.3f}] s, h floor {r['rollout/h_floor_frac']:.3f} "
+                  f"| runaways (test, gap > 100 mm) {r['rollout/runaway_test']}, rot > 30 deg {r['rollout/runaway_rot_test']} "
                   f"({r['rollout/wall_s']:.0f} s)", flush=True)
             if wb is not None:
                 wb.log({"rollout/train_step": step, **{k: v for k, v in r.items() if k.startswith("rollout/")}})
