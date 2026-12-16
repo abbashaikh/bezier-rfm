@@ -83,6 +83,49 @@ def make_windows(obs, fits, demo_ids):
     return {k: np.concatenate(v) for k, v in out.items()}
 
 
+def load_local_windows(fits_dir, obs, demo_ids):
+    """Read the pre-packed tau0 = 0 local windows of each demo, unnormalized.
+
+    Args:
+        fits_dir (Path): Directory of demo_<i>.hdf5 files from scripts/fit_local_windows.py.
+        obs (list): Per demo, observations (L, 53).
+        demo_ids (list): Demo indices, same order as obs.
+
+    Returns:
+        dict: Same schema as make_windows.
+    """
+    out = {k: [] for k in ("obs", "pos", "rot", "grip", "tau", "demo", "t")}
+    for o, d in zip(obs, demo_ids):
+        with h5py.File(fits_dir / f"demo_{d}.hdf5", "r") as f:
+            if (f.attrs["k"], f.attrs["m"], f.attrs["t_p"]) != (K, M, T_P):
+                raise ValueError(f"demo_{d}: k, m, t_p = {f.attrs['k']}, {f.attrs['m']}, {f.attrs['t_p']}, expected {K}, {M}, {T_P}")
+            win = {k: f[k][()].astype(np.float64) for k in ("pos", "rot", "grip", "tau")}
+        n = len(o) - 1
+        if len(win["tau"]) != n:
+            raise ValueError(f"demo_{d}: {len(win['tau'])} windows, expected {n}")
+        t = np.arange(n)
+        out["obs"].append(o[np.stack([np.maximum(t - 1, 0), t], 1)])
+        for k, v in (*win.items(), ("demo", np.full(n, d)), ("t", t)):
+            out[k].append(v)
+    return {k: np.concatenate(v) for k, v in out.items()}
+
+
+def load_windows(fits_dir, obs, demo_ids):
+    """Load local windows if fits_dir holds demo_<i>.hdf5 files, else cut windows from the g0 fits.
+
+    Args:
+        fits_dir (Path): Fit directory.
+        obs (list): Per demo, observations (L, 53).
+        demo_ids (list): Demo indices, same order as obs.
+
+    Returns:
+        dict: Windows, schema of make_windows.
+    """
+    if (fits_dir / f"demo_{demo_ids[0]}.hdf5").exists():
+        return load_local_windows(fits_dir, obs, demo_ids)
+    return make_windows(obs, load_fits(fits_dir, demo_ids), demo_ids)
+
+
 def fit_stats(obs, w):
     """Fit the scales: one global obs scale, the range of all control positions, and per-token tau mean and std.
 
@@ -94,8 +137,10 @@ def fit_stats(obs, w):
         NonUniformStats: Scales.
     """
     pos = w["pos"].reshape(-1, 3)
+    std = w["tau"].std(0)
+    # A constant token (tau(q[0]) = 0 in local windows) gets std 1, so its normalized value is 0, not NaN.
     return NonUniformStats(obs_scale=np.abs(np.concatenate(obs)).max(), pos_min=pos.min(0), pos_max=pos.max(0),
-                           tau_mean=w["tau"].mean(0), tau_std=w["tau"].std(0))
+                           tau_mean=w["tau"].mean(0), tau_std=np.where(std < 1e-8, 1.0, std))
 
 
 def normalize(w, stats):

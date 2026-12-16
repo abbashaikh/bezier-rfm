@@ -142,7 +142,7 @@ def log_entry(pos, rot, grip, h, tau0, raw, tau, n_plan, cap, stats):
             np.asarray(tau, np.float64), int(n_plan), int(min(n_plan, cap)))
 
 
-def make_policy(model, stats, nfe, key, log, cap=nb.MAX_STEPS, m=nb.M):
+def make_policy(model, stats, nfe, key, log, cap=nb.MAX_STEPS, m=nb.M, fix_tau0=False):
     """Build the rollout policy: one sampled chunk per request, plus a log of inference times.
 
     Args:
@@ -153,13 +153,14 @@ def make_policy(model, stats, nfe, key, log, cap=nb.MAX_STEPS, m=nb.M):
         log (dict): Filled per (demo, call) with the log_entry record of the executed chunk.
         cap (int): Most executed steps per call.
         m (int): Executed segments per call.
+        fix_tau0 (bool): Hold tau of token 1 at 0 (runs trained on local tau0 = 0 windows).
 
     Returns:
         tuple: policy(requests) -> list of {"actions": (n_i, 7)}, and the list of call times in s.
     """
     @jax.jit
     def run(model, obs, key):
-        return nub.sample(model, nub.sample_prior(key, obs.shape[0]), obs / stats.obs_scale, nfe)
+        return nub.sample(model, nub.sample_prior(key, obs.shape[0], fix_tau0), obs / stats.obs_scale, nfe, fix_tau0)
 
     times, calls = [], [0]
 
@@ -329,7 +330,7 @@ def save_calls(path, jobs, results, chunks, cont):
     print(f"wrote {path}", flush=True)
 
 
-def evaluate(path, model, stats, args, env_args, nfe, calls_path=None):
+def evaluate(path, model, stats, args, env_args, nfe, calls_path=None, fix_tau0=False):
     """Run all test and training-start episodes for one checkpoint.
 
     Args:
@@ -340,6 +341,7 @@ def evaluate(path, model, stats, args, env_args, nfe, calls_path=None):
         env_args (str): Environment metadata (absolute OSC controller).
         nfe (int): Sampler steps.
         calls_path (Path): If given, the per-step and per-call record is written there (save_calls).
+        fix_tau0 (bool): Hold tau of token 1 at 0 while sampling.
 
     Returns:
         dict: Scalar results of the checkpoint.
@@ -347,7 +349,7 @@ def evaluate(path, model, stats, args, env_args, nfe, calls_path=None):
     load_params(model, path)
     model.eval()
     log = {}
-    policy, times = make_policy(model, stats, nfe, jax.random.PRNGKey(args.seed), log, args.max_exec, args.m)
+    policy, times = make_policy(model, stats, nfe, jax.random.PRNGKey(args.seed), log, args.max_exec, args.m, fix_tau0)
     jobs = [{"demo": args.test_seed + i, "kind": "test"} for i in range(args.n_test)]
     jobs += [{"demo": f"demo_{i}", "kind": "train"} for i in range(args.n_train)]
     t0 = time.time()
@@ -499,7 +501,7 @@ def main():
         todo = sorted(s for s in saved if s not in done and (not args.steps or s in args.steps))
         for step in todo:
             calls_path = run_dir / f"{name}_{step:07d}.npz" if args.save_calls else None
-            r = evaluate(saved[step], model, stats, args, env_args, nfe, calls_path)
+            r = evaluate(saved[step], model, stats, args, env_args, nfe, calls_path, cfg.get("fix_tau0", False))
             r["step"] = step
             r["nfe"] = nfe
             r["max_steps"] = args.max_steps

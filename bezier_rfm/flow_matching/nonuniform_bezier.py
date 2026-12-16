@@ -35,19 +35,22 @@ class NonUniformState(NamedTuple):
     tau: jnp.ndarray  # (n, T_P)
 
 
-def sample_prior(key, n):
+def sample_prior(key, n, fix_tau0=False):
     """Draw prior tokens: N(0, I) positions, gripper values and tau, Haar rotations, independent per token.
 
     Args:
         key (jax.Array): PRNG key.
         n (int): Number of windows.
+        fix_tau0 (bool): Set tau of token 1 (q[0]) to 0.
 
     Returns:
         NonUniformState: Prior tokens.
     """
     kp, kr, kg, kt = jax.random.split(key, 4)
-    return NonUniformState(jax.random.normal(kp, (n, T_P, 3)), haar(kr, (n, T_P)), jax.random.normal(kg, (n, T_P)),
-                           jax.random.normal(kt, (n, T_P)))
+    tau = jax.random.normal(kt, (n, T_P))
+    if fix_tau0:
+        tau = tau.at[:, 1].set(0.0)
+    return NonUniformState(jax.random.normal(kp, (n, T_P, 3)), haar(kr, (n, T_P)), jax.random.normal(kg, (n, T_P)), tau)
 
 
 def geodesic(x0, x1, t):
@@ -81,7 +84,7 @@ def encode(x):
     return jnp.concatenate([x.pos, rot6, x.grip[..., None], x.tau[..., None]], -1)
 
 
-def loss(model, x0, x1, t, obs):
+def loss(model, x0, x1, t, obs, fix_tau0=False):
     """Compute the per-window MSE of each tangent term and the prior-to-target rotation angles.
 
     Args:
@@ -90,17 +93,22 @@ def loss(model, x0, x1, t, obs):
         x1 (NonUniformState): Target tokens.
         t (jnp.ndarray): Flow times, shape (n,).
         obs (jnp.ndarray): Normalized observations, shape (n, 2, D).
+        fix_tau0 (bool): Leave tau of token 1 (q[0]) out of the tau MSE.
 
     Returns:
         tuple: Term MSEs (n, 4) in TERMS order and angles |omega| (n, T_P).
     """
     xt, u = geodesic(x0, x1, t)
     se = (model(encode(xt), obs, t) - u) ** 2
-    terms = jnp.stack([se[..., :3].mean((1, 2)), se[..., 3:6].mean((1, 2)), se[..., 6].mean(1), se[..., 7].mean(1)], -1)
+    if fix_tau0:
+        tau_mse = (se[..., 7] * (jnp.arange(T_P) != 1)).sum(1) / (T_P - 1)
+    else:
+        tau_mse = se[..., 7].mean(1)
+    terms = jnp.stack([se[..., :3].mean((1, 2)), se[..., 3:6].mean((1, 2)), se[..., 6].mean(1), tau_mse], -1)
     return terms, jnp.linalg.norm(u[..., 3:6], axis=-1)
 
 
-def sample(model, x0, obs, nfe):
+def sample(model, x0, obs, nfe, fix_tau0=False):
     """Integrate the flow from t = 0 to 1 with exp-Euler steps and rotation projection.
 
     Args:
@@ -108,6 +116,7 @@ def sample(model, x0, obs, nfe):
         x0 (NonUniformState): Prior tokens.
         obs (jnp.ndarray): Normalized observations, shape (n, 2, D).
         nfe (int): Number of steps.
+        fix_tau0 (bool): Keep tau of token 1 (q[0]) at its prior value.
 
     Returns:
         NonUniformState: Samples at t = 1.
@@ -117,8 +126,9 @@ def sample(model, x0, obs, nfe):
     def step(x, k):
         v = model(encode(x), obs, jnp.full(x.grip.shape[:1], k * dt))
         pos, rot = pose.exp(x.pos, x.rot, dt * v[..., :3], dt * v[..., 3:6])
+        v_tau = v[..., 7].at[:, 1].set(0.0) if fix_tau0 else v[..., 7]
         # Projection removes float32 drift off SO(3).
-        return NonUniformState(pos, pose.project_rot(rot), x.grip + dt * v[..., 6], x.tau + dt * v[..., 7]), None
+        return NonUniformState(pos, pose.project_rot(rot), x.grip + dt * v[..., 6], x.tau + dt * v_tau), None
 
     x1, _ = jax.lax.scan(step, x0, jnp.arange(nfe))
     return x1
