@@ -14,6 +14,9 @@ Dense-chunk RFM policy (H50): --chunk, --run is the chunk run.
 Dense-chunk DDPM policy (H51): --ddpm, --run is the DDPM run; --ddim-steps N samples with DDIM.
     uv run python scripts/failure_analysis.py --ddpm --ddim-steps 10 --run checkpoints/dp-t --step 1900000 --n-test 50 \
         --demos-file data/robomimic/datasets/tool_hang/ph/low_dim_abs.hdf5 --out docs/tool_hang/h53/dpt_ddim10_1900000.npz
+Uniform-Bezier RFM policy (H55): --uniform-bezier, --run is the uniform-Bezier run.
+    uv run python scripts/failure_analysis.py --uniform-bezier --run checkpoints/uniform-bezier --step 1900000 \
+        --demos-file data/robomimic/datasets/tool_hang/ph/low_dim_abs.hdf5 --out docs/tool_hang/h58/ub_1900000.npz
 """
 
 import argparse
@@ -40,6 +43,7 @@ import eval_chunk as ec
 import eval_ddpm as ed
 import eval_joint as ej
 import eval_two_stage as ets
+import eval_uniform_bezier as eub
 from eval import ROOT, make_policy
 
 PHASES = ("frame grasped", "frame assembled", "tool grasped", "tool hung")
@@ -90,6 +94,7 @@ def main():
     ap.add_argument("--joint", action="store_true", help="--run is a joint RFM run (plan.md 12)")
     ap.add_argument("--chunk", action="store_true", help="--run is a dense-chunk RFM run (H50)")
     ap.add_argument("--ddpm", action="store_true", help="--run is a dense-chunk DDPM run (H51)")
+    ap.add_argument("--uniform-bezier", action="store_true", help="--run is a uniform-Bezier RFM run (H55)")
     ap.add_argument("--ddim-steps", type=int, help="DDIM steps (--ddpm only; default: DDPM over all K steps)")
     args = ap.parse_args()
     run_dir = Path(args.run)
@@ -118,6 +123,13 @@ def main():
         executor_cls = ec.ChunkExecutor
         sched = ddpm.make_schedule(cfg["num_train_timesteps"])
         policy, _ = ed.make_policy(model, stats, sched, args.ddim_steps, jax.random.PRNGKey(args.seed))
+    elif args.uniform_bezier:
+        stats, _ = wl.load_stats(run_dir / "stats.json", cls=chunk.ChunkStats)
+        model = ChunkTransformer(nnx.Rngs(params=0, dropout=0), t_p=cfg["t_p"], dropout=cfg["dropout"])
+        load_params(model, run_dir / f"ema_{args.step:07d}.pkl")
+        model.eval()
+        executor_cls = eub.UniformBezierExecutor
+        policy, _ = eub.make_policy(model, stats, args.nfe, jax.random.PRNGKey(args.seed), {})
     elif args.timing_run is None:
         stats, _ = wl.load_stats(run_dir / "stats.json")
         model = SplineTransformer(nnx.Rngs(params=0, dropout=0), dropout=cfg["dropout"])
@@ -144,7 +156,7 @@ def main():
     jobs = [{"demo": args.test_seed + i, "kind": "test"} for i in range(args.n_test)]
     jobs += [{"demo": f"demo_{i}", "kind": "train"} for i in range(args.n_train)]
     chunks = {}
-    if args.chunk or args.ddpm:
+    if args.chunk or args.ddpm or args.uniform_bezier:
         inner = policy
 
         def policy(requests):

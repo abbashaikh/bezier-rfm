@@ -131,11 +131,12 @@ def unnormalize_tau(tau, stats):
     return np.asarray(tau, np.float64) * np.asarray(stats.tau_std, np.float64) + np.asarray(stats.tau_mean, np.float64)
 
 
-def plan_steps(tau):
+def plan_steps(tau, m=M):
     """Turn the knot times of each window into the spline start, durations and number of executed steps.
 
     Args:
         tau (np.ndarray): tau in s, shape (n, T_P).
+        m (int): Executed segments per call.
 
     Returns:
         tuple: tau0 (n,), durations h (n, K) after the floor, executed steps (n,), raw durations (n, K) before the floor.
@@ -145,18 +146,18 @@ def plan_steps(tau):
     tau0 = np.minimum(tau_q[:, 0], 0.0)
     raw = np.concatenate([(tau_q[:, 1] - tau0)[:, None], np.diff(tau_q[:, 1:], axis=1)], 1)
     h = np.maximum(raw, H_FLOOR)
-    t_exec = tau0 + h[:, :M].sum(1)
-    # Ticks 0.05 (i + 1) <= t_exec; the tolerance keeps a tick that lies on knot 3.
+    t_exec = tau0 + h[:, :m].sum(1)
+    # Ticks 0.05 (i + 1) <= t_exec; the tolerance keeps a tick that lies on knot m.
     n = np.clip(np.floor(t_exec / DT + 1e-6).astype(int), 1, MAX_STEPS)
     return tau0, h, n, raw
 
 
-def _tick_times(h, tau0, xp=np):
-    # Spline times of the MAX_STEPS ticks, inside the executed segments 0 .. M - 1.
-    return xp.clip(xp.asarray(TICKS, h.dtype)[None] - tau0[:, None], 0.0, h[:, :M].sum(1, keepdims=True))
+def _tick_times(h, tau0, xp=np, m=M):
+    # Spline times of the MAX_STEPS ticks, inside the executed segments 0 .. m - 1.
+    return xp.clip(xp.asarray(TICKS, h.dtype)[None] - tau0[:, None], 0.0, h[:, :m].sum(1, keepdims=True))
 
 
-def decode_steps(pos, rot, h, tau0):
+def decode_steps(pos, rot, h, tau0, m=M):
     """Decode the poses of each window at the MAX_STEPS ticks t_now + 0.05 .. t_now + 1.0 s.
 
     Args:
@@ -164,12 +165,13 @@ def decode_steps(pos, rot, h, tau0):
         rot (jnp.ndarray): Token rotations, shape (n, T_P, 3, 3).
         h (jnp.ndarray): Durations, shape (n, K).
         tau0 (jnp.ndarray): Spline start times, shape (n,).
+        m (int): Executed segments per call (static under jit).
 
     Returns:
         tuple: Positions (n, MAX_STEPS, 3) and rotations (n, MAX_STEPS, 3, 3); rows past the executed steps are clipped.
     """
     h, tau0 = jnp.asarray(h, pos.dtype), jnp.asarray(tau0, pos.dtype)
-    t = _tick_times(h, tau0, jnp)
+    t = _tick_times(h, tau0, jnp, m)
 
     def one(p, r, hh, tt):
         # Dummy H1[4] = q[4]: it shapes only segment 3, which is never evaluated; rho_3 = h_2 / h_3 stays exact.
@@ -179,16 +181,17 @@ def decode_steps(pos, rot, h, tau0):
     return jax.vmap(one)(pos, rot, h, t)
 
 
-def decode_grip(grip, h, tau0):
+def decode_grip(grip, h, tau0, m=M):
     """Decode the gripper channel of each window at the MAX_STEPS ticks.
 
     Args:
         grip (np.ndarray): Gripper tokens, shape (n, T_P).
         h (np.ndarray): Durations, shape (n, K).
         tau0 (np.ndarray): Spline start times, shape (n,).
+        m (int): Executed segments per call.
 
     Returns:
         np.ndarray: Gripper values, shape (n, MAX_STEPS).
     """
-    grip, t = np.asarray(grip, np.float64), _tick_times(np.asarray(h), np.asarray(tau0))
+    grip, t = np.asarray(grip, np.float64), _tick_times(np.asarray(h), np.asarray(tau0), m=m)
     return np.stack([gripper.decode(c[KNOTS], np.r_[c[HANDLES], c[-1]], hh, tt) for c, hh, tt in zip(grip, np.asarray(h), t)])

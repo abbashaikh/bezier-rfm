@@ -10,6 +10,8 @@ Run from the repo root, next to scripts/train_nonuniform_bezier.py (same --run):
 Runaway diagnosis on one checkpoint (per-step and per-call record in <results stem>_<step>.npz), uncapped and capped:
     uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier --steps 1748000 --max-steps 1000 --n-test 200 --save-calls --wandb disabled
     uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier --steps 1748000 --max-steps 1000 --n-test 200 --save-calls --max-exec 8 --wandb disabled
+Two executed segments per call instead of the trained m = 3 (to eval_steps1000_m2_n200.jsonl):
+    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier --steps 1900000 --max-steps 1000 --n-test 200 --m 2 --wandb disabled
 The W&B key comes only from the WANDB_API_KEY environment variable.
 """
 
@@ -93,10 +95,10 @@ class NonUniformBezierExecutor:
         return idx, actions
 
 
-decode_jit = jax.jit(nb.decode_steps)
+decode_jit = jax.jit(nb.decode_steps, static_argnames="m")
 
 
-def window_actions(pos, rot, grip, tau, stats, cap=nb.MAX_STEPS):
+def window_actions(pos, rot, grip, tau, stats, cap=nb.MAX_STEPS, m=nb.M):
     """Plan and decode the executed commands of each window.
 
     Args:
@@ -106,13 +108,14 @@ def window_actions(pos, rot, grip, tau, stats, cap=nb.MAX_STEPS):
         tau (np.ndarray): tau in s, shape (n, T_P).
         stats (NonUniformStats): Scales.
         cap (int): Most executed steps per window.
+        m (int): Executed segments per window.
 
     Returns:
         tuple: Per window actions (n_i, 7) (list), tau0 (n,), durations h (n, K), raw durations (n, K), planned steps (n,).
     """
-    tau0, h, n, raw = nb.plan_steps(tau)
-    p, r = jax.device_get(decode_jit(jnp.asarray(pos, jnp.float32), jnp.asarray(rot, jnp.float32), h, tau0))
-    g = nb.decode_grip(grip, h, tau0)
+    tau0, h, n, raw = nb.plan_steps(tau, m)
+    p, r = jax.device_get(decode_jit(jnp.asarray(pos, jnp.float32), jnp.asarray(rot, jnp.float32), h, tau0, m=m))
+    g = nb.decode_grip(grip, h, tau0, m)
     act = chunk.to_actions(chunk.ChunkState(p, r, np.where(g > 0.0, 1.0, -1.0)), stats)
     return [a[:k] for a, k in zip(act, np.minimum(n, cap))], tau0, h, raw, n
 
@@ -139,7 +142,7 @@ def log_entry(pos, rot, grip, h, tau0, raw, tau, n_plan, cap, stats):
             np.asarray(tau, np.float64), int(n_plan), int(min(n_plan, cap)))
 
 
-def make_policy(model, stats, nfe, key, log, cap=nb.MAX_STEPS):
+def make_policy(model, stats, nfe, key, log, cap=nb.MAX_STEPS, m=nb.M):
     """Build the rollout policy: one sampled chunk per request, plus a log of inference times.
 
     Args:
@@ -149,6 +152,7 @@ def make_policy(model, stats, nfe, key, log, cap=nb.MAX_STEPS):
         key (jax.Array): PRNG key of the prior draws.
         log (dict): Filled per (demo, call) with the log_entry record of the executed chunk.
         cap (int): Most executed steps per call.
+        m (int): Executed segments per call.
 
     Returns:
         tuple: policy(requests) -> list of {"actions": (n_i, 7)}, and the list of call times in s.
@@ -164,7 +168,7 @@ def make_policy(model, stats, nfe, key, log, cap=nb.MAX_STEPS):
         t0 = time.perf_counter()
         x = jax.device_get(run(model, obs, jax.random.fold_in(key, calls[0])))
         tau = nb.unnormalize_tau(x.tau, stats)
-        actions, tau0, h, raw, n = window_actions(x.pos, x.rot, x.grip, tau, stats, cap)
+        actions, tau0, h, raw, n = window_actions(x.pos, x.rot, x.grip, tau, stats, cap, m)
         times.append(time.perf_counter() - t0)
         calls[0] += 1
         for i, r in enumerate(requests):
@@ -189,12 +193,13 @@ def _pose_vel(pos, rot, h, t):
     return jax.vmap(one)(pos, rot, h, t)
 
 
-def continuity(chunks, call_steps, bucket=512):
+def continuity(chunks, call_steps, m=nb.M, bucket=512):
     """Measure the C0 and C1 gaps between consecutive chunks of each episode, both evaluated at the replan time.
 
     Args:
         chunks (list): Per episode, per call the log_entry record, in call order.
         call_steps (list): Per episode, step k of each call, shape (calls,).
+        m (int): Executed segments per call.
         bucket (int): Boundaries are padded to a multiple of this, so the jitted evaluation compiles rarely.
 
     Returns:
@@ -208,7 +213,7 @@ def continuity(chunks, call_steps, bucket=512):
         p, r = np.stack([c[0] for c in ch]), np.stack([c[1] for c in ch])
         hh, tau0 = np.stack([c[3] for c in ch]), np.array([c[4] for c in ch])
         # Call a, made at step k_a, is evaluated at the next call's time t_replan = 0.05 (k_b - k_a); call b at its own t_now.
-        s_prev = np.clip(DT * np.diff(ks) - tau0[:-1], 0.0, hh[:-1, :nb.M].sum(1))
+        s_prev = np.clip(DT * np.diff(ks) - tau0[:-1], 0.0, hh[:-1, :m].sum(1))
         pos += [p[:-1], p[1:]]
         rot += [r[:-1], r[1:]]
         h += [hh[:-1], hh[1:]]
@@ -227,13 +232,14 @@ def continuity(chunks, call_steps, bucket=512):
     return np.split(gaps, np.cumsum(n_b)[:-1])
 
 
-def diagnostics(jobs, results, log):
+def diagnostics(jobs, results, log, m=nb.M):
     """Summarize tracking gap, cross-chunk continuity, jerk and chunk timing over all episodes.
 
     Args:
         jobs (list): Episode dicts with demo.
         results (list): Rollout results, in job order.
         log (dict): Executed chunks keyed by (demo, call).
+        m (int): Executed segments per call.
 
     Returns:
         tuple: Scalar results (dict), per-episode results (list of dict), and per episode the chunks (list) and
@@ -241,7 +247,7 @@ def diagnostics(jobs, results, log):
     """
     gaps = [tracking_gap(r) for r in results]
     chunks = [[log[(j["demo"], c)] for c in range(r["calls"])] for j, r in zip(jobs, results)]
-    cont = continuity(chunks, [r["call_steps"] for r in results])
+    cont = continuity(chunks, [r["call_steps"] for r in results], m)
     jerks = [jerk(r["actions"]) for r in results]
     c = np.concatenate(cont)
     lin, ang = np.concatenate([j[0] for j in jerks]), np.concatenate([j[1] for j in jerks])
@@ -341,13 +347,13 @@ def evaluate(path, model, stats, args, env_args, nfe, calls_path=None):
     load_params(model, path)
     model.eval()
     log = {}
-    policy, times = make_policy(model, stats, nfe, jax.random.PRNGKey(args.seed), log, args.max_exec)
+    policy, times = make_policy(model, stats, nfe, jax.random.PRNGKey(args.seed), log, args.max_exec, args.m)
     jobs = [{"demo": args.test_seed + i, "kind": "test"} for i in range(args.n_test)]
     jobs += [{"demo": f"demo_{i}", "kind": "train"} for i in range(args.n_train)]
     t0 = time.time()
     results = rollout(env_args, str(args.source), jobs, policy, n_envs=args.n_envs, batch_size=args.n_envs,
                       max_steps=args.max_steps, stop_on_success=True, executor_cls=NonUniformBezierExecutor)
-    diag, eps, chunks, cont = diagnostics(jobs, results, log)
+    diag, eps, chunks, cont = diagnostics(jobs, results, log, args.m)
     if calls_path is not None:
         save_calls(calls_path, jobs, results, chunks, cont)
     test = [r["success"] for j, r in zip(jobs, results) if j["kind"] == "test"]
@@ -446,9 +452,13 @@ def main():
     ap.add_argument("--tol", type=float, default=1e-6, help="--oracle tolerance")
     ap.add_argument("--max-exec", type=int, default=nb.MAX_STEPS,
                     help=f"most executed steps per call (default {nb.MAX_STEPS}: no extra cap); results go to *_cap<N>.jsonl")
+    ap.add_argument("--m", type=int, default=nb.M, help=f"executed segments per call (default {nb.M}, as trained); results go to *_m<N>.jsonl")
     ap.add_argument("--save-calls", action="store_true",
                     help="write the per-step and per-call record of each checkpoint to <results stem>_<step>.npz")
     args = ap.parse_args()
+    if not 1 <= args.m <= nb.K - 1:
+        # Segment K - 1 has a dummy end handle (decode_steps), so it is never executed.
+        ap.error(f"--m must be in 1 .. {nb.K - 1}")
     if not 1 <= args.max_exec <= nb.MAX_STEPS:
         ap.error(f"--max-exec must be in 1 .. {nb.MAX_STEPS}")
     with h5py.File(args.demos_file, "r") as d:
@@ -463,6 +473,7 @@ def main():
     name = "eval" if nfe == cfg["nfe"] else f"eval_nfe{nfe}"
     # Settings that change the results get their own file, so they never mix with (or are skipped by) the default runs.
     name += "" if args.max_steps == 700 else f"_steps{args.max_steps}"
+    name += "" if args.m == nb.M else f"_m{args.m}"
     name += "" if args.max_exec == nb.MAX_STEPS else f"_cap{args.max_exec}"
     name += "" if args.n_test == 50 else f"_n{args.n_test}"
     name += "_calls" if args.save_calls else ""
@@ -474,7 +485,7 @@ def main():
         # The W&B keys have no NFE, so another NFE would overwrite the curves of the training run.
         ap.error("--nfe other than the config's needs --wandb disabled")
     if name != "eval" and args.wandb != "disabled":
-        ap.error("--max-steps other than 700, --max-exec, --n-test other than 50 and --save-calls need --wandb disabled")
+        ap.error("--max-steps other than 700, --m, --max-exec, --n-test other than 50 and --save-calls need --wandb disabled")
     stats, _ = wl.load_stats(run_dir / "stats.json", cls=nub.NonUniformStats)
     model = ChunkTransformer(nnx.Rngs(params=0, dropout=0), tok_in=11, tok_out=8, t_p=cfg["t_p"], dropout=cfg["dropout"])
     done = set()
