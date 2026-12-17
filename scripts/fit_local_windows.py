@@ -10,6 +10,7 @@ for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUME
 os.environ.setdefault("XLA_FLAGS", "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1")
 
 import argparse
+import shutil
 import sys
 import time
 from multiprocessing import get_context
@@ -25,8 +26,7 @@ jax.config.update("jax_enable_x64", True)
 
 # add_gripper_channel imports fit_gripper as a top-level module.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from add_gripper_channel import fit_controls  # noqa: E402
-from fit_gripper import ramp  # noqa: E402
+from fit_gripper import design, ramp  # noqa: E402
 
 from bezier_rfm.fitting import bezier, gripper  # noqa: E402
 from bezier_rfm.fitting.density import speed_weight  # noqa: E402
@@ -34,6 +34,7 @@ from bezier_rfm.fitting.fit import CONTROL_DT, fit, initialize  # noqa: E402
 from bezier_rfm.fitting.tail import brake_and_hold  # noqa: E402
 
 MAX_STEPS = 20
+GRIP_REG = 1e-3  # ridge weight per gripper control, toward the ramp at the control's time
 TICKS = CONTROL_DT * np.arange(1, MAX_STEPS + 1)
 
 
@@ -102,7 +103,62 @@ def pose_at(p, r, t_grid, t):
     return (1 - a) * p[j - 1] + a * p[j], r[j - 1] @ Rotation.from_rotvec(a * rel).as_matrix()
 
 
-def fit_window(t_idx, t_aug, s_aug, p_aug, r_aug, g_ramp, k, reg_weight):
+def fit_grip_controls(h, t, target, fix_g0, prior, reg):
+    """Fit the gripper controls by least squares with a ridge pull toward prior values, optionally with G_0 = g_0.
+
+    Args:
+        h (np.ndarray): Segment durations in s, shape (K,).
+        t (np.ndarray): Target times relative to knot 0, shape (M,).
+        target (np.ndarray): Target values, shape (M,).
+        fix_g0 (bool): Whether the first handle equals the first knot value.
+        prior (np.ndarray): Prior values of (g_0..g_K, G_0..G_K), shape (2 (K + 1),).
+        reg (float): Ridge weight per control.
+
+    Returns:
+        tuple: Knot values g, shape (K + 1,), and handles G, shape (K + 1,).
+    """
+    k1 = len(h) + 1
+    # g_K and G_K appear only in the last segment, which can hold 1-2 rows; without the ridge they can reach |g| ~ 1e4.
+    a = np.concatenate([design(h, t), np.sqrt(reg) * np.eye(2 * k1)])
+    b = np.concatenate([target, np.sqrt(reg) * prior])
+    if fix_g0:
+        # G_0 = g_0: merge the G_0 column into the g_0 column and solve without it.
+        a[:, 0] += a[:, k1]
+        a = np.delete(a, k1, axis=1)
+    x = np.linalg.lstsq(a, b, rcond=None)[0]
+    if fix_g0:
+        x = np.insert(x, k1, x[0])
+    return x[:k1], x[k1:]
+
+
+def fit_grip(t_idx, t_aug, tk, g_ramp, grip_reg):
+    """Fit the gripper channel of one window and pack its T_P = 2K + 2 tokens.
+
+    Args:
+        t_idx (int): Anchor row of the augmented actions.
+        t_aug (np.ndarray): Row times, shape (A,).
+        tk (np.ndarray): Knot times from the anchor, shape (K + 1,).
+        g_ramp (np.ndarray): Gripper ramp of rows 1 .. A - 1, shape (A - 1,).
+        grip_reg (float): Ridge weight per control.
+
+    Returns:
+        np.ndarray: Gripper tokens, shape (T_P,).
+    """
+    t_now, h, fix_h0 = t_aug[t_idx], np.diff(tk), t_idx == 0
+    # Row 0 is the synthetic rest pose, not a command; for t_idx > 0 the anchor row is a real command.
+    lo = t_now + 1e-9 if fix_h0 else t_now - 1e-9
+    g_rows = np.flatnonzero((t_aug >= lo) & (t_aug <= t_now + tk[-1] + 1e-9))
+    # Prior: the ramp at each control's own time (knots at tk, handles a third into their segment, G_K past the end).
+    t_ctrl = np.r_[tk, tk + np.r_[h, h[-1]] / 3.0] + t_now
+    prior = np.interp(t_ctrl, t_aug[1:], g_ramp)
+    g, big_g = fit_grip_controls(h, t_aug[g_rows] - t_now, g_ramp[g_rows - 1], fix_h0, prior, grip_reg)
+    k = len(h)
+    grip = np.zeros(2 * k + 2)
+    grip[0], grip[1::2], grip[2::2] = 2 * g[0] - big_g[0], g, big_g[:k]
+    return grip
+
+
+def fit_window(t_idx, t_aug, s_aug, p_aug, r_aug, g_ramp, k, reg_weight, grip_reg):
     """Fit one tau0 = 0 window at anchor row t_idx and pack its T_P = 2K + 2 tokens.
 
     Args:
@@ -114,6 +170,7 @@ def fit_window(t_idx, t_aug, s_aug, p_aug, r_aug, g_ramp, k, reg_weight):
         g_ramp (np.ndarray): Gripper ramp of rows 1 .. A - 1, shape (A - 1,).
         k (int): Segments per window.
         reg_weight (float): Endpoint-acceleration penalty of fit.
+        grip_reg (float): Ridge weight per gripper control.
 
     Returns:
         tuple: pos (T_P, 3), rot (T_P, 3, 3), grip (T_P,), tau (T_P,), h (K,), fit diagnostics dict.
@@ -134,20 +191,15 @@ def fit_window(t_idx, t_aug, s_aug, p_aug, r_aug, g_ramp, k, reg_weight):
     c0.q_pos[-1], c0.q_rot[-1] = pose_at(p_aug, r_aug, t_aug, t_end)
     c, diag = fit(c0, h, t_loc, p_aug[rows], r_aug[rows], len(rows) + 2, fix_h0=fix_h0, reg_weight=reg_weight)
 
-    # Row 0 is the synthetic rest pose, not a command; for t_idx > 0 the anchor row is a real command.
-    lo = t_now + 1e-9 if fix_h0 else t_now - 1e-9
-    g_rows = np.flatnonzero((t_aug >= lo) & (t_aug <= t_end + 1e-9))
-    g, big_g = fit_controls(h, t_aug[g_rows] - t_now, g_ramp[g_rows - 1], fix_h0)
-
     # Incoming handle H2[-1]: reflection of H1[0] across q[0]; Exp(-Log(A)) = A^T, so R = q H^T q.
     h2_pos = 2 * c.q_pos[0] - c.h_pos[0]
     h2_rot = c.q_rot[0] @ c.h_rot[0].T @ c.q_rot[0]
     t_p = 2 * k + 2
-    pos, rot, grip, tau = np.zeros((t_p, 3)), np.zeros((t_p, 3, 3)), np.zeros(t_p), np.zeros(t_p)
-    pos[0], rot[0], grip[0], tau[0] = h2_pos, h2_rot, 2 * g[0] - big_g[0], -h[0] / 3.0
-    pos[1::2], rot[1::2], grip[1::2], tau[1::2] = c.q_pos, c.q_rot, g, tk
-    pos[2::2], rot[2::2], grip[2::2], tau[2::2] = c.h_pos[:k], c.h_rot[:k], big_g[:k], tk[:-1] + h / 3.0
-    return pos, rot, grip, tau, h, diag
+    pos, rot, tau = np.zeros((t_p, 3)), np.zeros((t_p, 3, 3)), np.zeros(t_p)
+    pos[0], rot[0], tau[0] = h2_pos, h2_rot, -h[0] / 3.0
+    pos[1::2], rot[1::2], tau[1::2] = c.q_pos, c.q_rot, tk
+    pos[2::2], rot[2::2], tau[2::2] = c.h_pos[:k], c.h_rot[:k], tk[:-1] + h / 3.0
+    return pos, rot, fit_grip(t_idx, t_aug, tk, g_ramp, grip_reg), tau, h, diag
 
 
 @jax.jit
@@ -224,19 +276,19 @@ def demo_job(job):
     """Fit every window of one demo and write <out-dir>/<demo>.hdf5 atomically.
 
     Args:
-        job (tuple): Output path, actions path, start path, demo name, c, k, m, h_min, reg_weight, grip_sigma.
+        job (tuple): Output path, actions path, start path, demo name, c, k, m, h_min, reg_weight, grip_sigma, grip_reg.
 
     Returns:
         str: Summary line.
     """
-    out, actions_path, start_path, name, c, k, m, h_min, reg_weight, sigma = job
+    out, actions_path, start_path, name, c, k, m, h_min, reg_weight, sigma, grip_reg = job
     start = time.perf_counter()
     aug, s_aug, n_real, info = load_demo(actions_path, start_path, name, c, k, h_min)
     t_aug = CONTROL_DT * np.arange(len(aug))
     p_aug, r_aug = aug[:, :3], Rotation.from_rotvec(aug[:, 3:6]).as_matrix()
     g_ramp = ramp(aug[1:, 6], t_aug[1:], sigma)
 
-    windows = [fit_window(t_idx, t_aug, s_aug, p_aug, r_aug, g_ramp, k, reg_weight) for t_idx in range(n_real - 1)]
+    windows = [fit_window(t_idx, t_aug, s_aug, p_aug, r_aug, g_ramp, k, reg_weight, grip_reg) for t_idx in range(n_real - 1)]
     pos, rot, grip, tau, h = (np.stack([w[i] for w in windows]) for i in range(5))
     diags = [w[5] for w in windows]
 
@@ -262,13 +314,48 @@ def demo_job(job):
         f.create_dataset("fit_charts", data=np.array([d["charts"] for d in diags], np.int32))
         f.create_dataset("win_pos_rms_mm", data=1000 * win_pos)
         f.attrs.update({"demo": name, "c": c, "h_min": h_min, "k": k, "m": m, "t_p": 2 * k + 2, "reg_weight": reg_weight,
-                        "grip_sigma": sigma, "n_real": n_real, "n_brake": info["n_brake"], "n_hold": info["n_hold"],
+                        "grip_sigma": sigma, "grip_reg": grip_reg, "grip_max_abs": np.abs(grip).max(), "n_real": n_real, "n_brake": info["n_brake"], "n_hold": info["n_hold"],
                         "seconds": seconds, **stats})
     os.replace(temporary, out)
     return (f"{name}: {n_real - 1} windows, exec pos {stats['pos_rms_exec_mm']:.2f} mm / rot {stats['rot_rms_exec_deg']:.3f} deg / "
             f"grip {100 * stats['grip_agree_exec']:.2f}%, h8 pos {stats['pos_rms_h8_mm']:.2f} mm / rot {stats['rot_rms_h8_deg']:.3f} deg / "
             f"grip {100 * stats['grip_agree_h8']:.2f}%, worst window {1000 * win_pos.max():.2f} mm, "
-            f"min h {h.min():.4f} s, max |tau0| {np.abs(tau[:, 1]).max():.1e} ({seconds:.0f} s)")
+            f"min h {h.min():.4f} s, max |tau0| {np.abs(tau[:, 1]).max():.1e}, max |grip| {np.abs(grip).max():.2f} ({seconds:.0f} s)")
+
+
+def refit_grip_job(job):
+    """Refit only the gripper tokens of one existing demo file, keep its poses and times, and rewrite it atomically.
+
+    Args:
+        job (tuple): File path, actions path, start path, grip_reg.
+
+    Returns:
+        str: Summary line.
+    """
+    path, actions_path, start_path, grip_reg = job
+    with h5py.File(path, "r") as f:
+        attrs = dict(f.attrs)
+        pos, rot, tau, old = (f[key][()] for key in ("pos", "rot", "tau", "grip"))
+    name, c, k, m, h_min, sigma = (attrs[key] for key in ("demo", "c", "k", "m", "h_min", "grip_sigma"))
+    aug, _, n_real, _ = load_demo(actions_path, start_path, name, float(c), int(k), float(h_min))
+    t_aug = CONTROL_DT * np.arange(len(aug))
+    g_ramp = ramp(aug[1:, 6], t_aug[1:], float(sigma))
+    grip = np.stack([fit_grip(t_idx, t_aug, tau[t_idx, 1::2], g_ramp, grip_reg) for t_idx in range(n_real - 1)])
+
+    *dec, n_plan = decode_windows(pos, rot, grip, tau, int(m))
+    _, _, agree, valid = window_errors(dec, n_plan, aug, n_real)
+    h8 = valid & (np.arange(1, MAX_STEPS + 1)[None] <= 8)
+    stats = {"grip_agree_exec": float(agree[valid].mean()), "grip_agree_h8": float(agree[h8].mean()),
+             "grip_reg": grip_reg, "grip_max_abs": np.abs(grip).max()}
+
+    temporary = path.with_name(path.name + ".tmp")
+    shutil.copyfile(path, temporary)
+    with h5py.File(temporary, "r+") as f:
+        f["grip"][...] = grip
+        f.attrs.update(stats)
+    os.replace(temporary, path)
+    return (f"{name}: grip exec {100 * stats['grip_agree_exec']:.2f}% / h8 {100 * stats['grip_agree_h8']:.2f}%, "
+            f"max |grip| {np.abs(old).max():.2f} -> {stats['grip_max_abs']:.2f}")
 
 
 def pack_chained(out_dir, actions_path, out, m):
@@ -318,6 +405,31 @@ def pack_chained(out_dir, actions_path, out, m):
     print(f"Wrote {out}")
 
 
+def refit_grip(args):
+    """Refit the gripper tokens of every listed demo file whose grip_reg differs from --grip-reg, in parallel.
+
+    Args:
+        args (Namespace): Command-line arguments.
+
+    Returns:
+        None: Nothing.
+    """
+    paths = [args.out_dir / f"{name}.hdf5" for name in args.demos]
+    missing = [p.name for p in paths if not p.exists()]
+    if missing:
+        raise SystemExit(f"missing files in {args.out_dir}: {missing[:5]} ...")
+    todo = []
+    for p in paths:
+        with h5py.File(p, "r") as f:
+            if f.attrs.get("grip_reg") != args.grip_reg:
+                todo.append((p, str(args.actions), str(args.rest_start), args.grip_reg))
+    print(f"{len(todo)} demos to refit ({len(paths) - len(todo)} already have grip_reg {args.grip_reg})", flush=True)
+    t_all = time.perf_counter()
+    with get_context("spawn").Pool(args.workers, maxtasksperchild=20) as pool:
+        for done, line in enumerate(pool.imap_unordered(refit_grip_job, todo), 1):
+            print(f"[{done}/{len(todo)}] {line} | elapsed {(time.perf_counter() - t_all) / 60:.1f} min", flush=True)
+
+
 def main():
     """Fit all demos in parallel, one file per demo, or pack chained actions with --pack-chained.
 
@@ -337,10 +449,13 @@ def main():
     parser.add_argument("--h-min", type=float, default=0.10)
     parser.add_argument("--reg-weight", type=float, default=1e-6)
     parser.add_argument("--grip-sigma", type=float, default=0.05)
+    parser.add_argument("--grip-reg", type=float, default=GRIP_REG, help="Ridge weight per gripper control")
     parser.add_argument("--workers", type=int, default=10)
     parser.add_argument("--demos", nargs="+", default=["demo_0", "demo_17"], help='Demonstration names, or "all"')
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--pack-chained", type=Path, help="Pack chained executed actions of all files in --out-dir into this file and exit")
+    parser.add_argument("--refit-grip", action="store_true",
+                        help="Refit only the gripper tokens of the existing files in --out-dir with --grip-reg, and exit")
     args = parser.parse_args()
     if not 1 <= args.m < args.k:
         parser.error("need 1 <= --m < --k: the packed tokens drop H1[K], so segment K - 1 does not decode exactly")
@@ -350,9 +465,12 @@ def main():
     if args.demos == ["all"]:
         with h5py.File(args.actions, "r") as f:
             args.demos = sorted(f["data"].keys(), key=lambda key: int(key.split("_")[1]))
+    if args.refit_grip:
+        refit_grip(args)
+        return
     args.out_dir.mkdir(parents=True, exist_ok=True)
     jobs = [(args.out_dir / f"{name}.hdf5", str(args.actions), str(args.rest_start), name, args.c, args.k, args.m,
-             args.h_min, args.reg_weight, args.grip_sigma) for name in args.demos]
+             args.h_min, args.reg_weight, args.grip_sigma, args.grip_reg) for name in args.demos]
     total = len(jobs)
     jobs = [job for job in jobs if not job[0].exists()]
     print(f"{len(jobs)} demos to fit ({total - len(jobs)} already exist, {total} total)", flush=True)
