@@ -16,6 +16,7 @@ from multiprocessing import get_context
 from pathlib import Path
 
 import h5py
+import jax
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -202,6 +203,9 @@ def demo_job(job):
                         "no_tail": True, "n_brake": 0, "n_hold": 0, "n_dropped": n_real - 1 - len(t_idx),
                         "seconds": seconds, **stats})
     os.replace(temporary, out)
+    # Each (k_valid, row count) shape compiles new code with ~30k memory maps per demo; free it before the next demo,
+    # or a worker passes the default vm.max_map_count (65530) and LLVM fails to allocate.
+    jax.clear_caches()
     warn = f" WARNING max |grip| > {GRIP_WARN}" if grip_max > GRIP_WARN else ""
     return (f"{name}: {len(t_idx)} windows ({n_real - 1 - len(t_idx)} dropped, k_valid counts "
             f"{np.bincount(k_valid, minlength=k + 1)[1:].tolist()}), exec pos {stats['pos_rms_exec_mm']:.2f} mm / "
@@ -301,7 +305,7 @@ def main():
     jobs = [job for job in jobs if not job[0].exists()]
     print(f"{len(jobs)} demos to fit ({total - len(jobs)} already exist, {total} total)", flush=True)
     t_all = time.perf_counter()
-    # JAX is not fork-safe once started, so the workers are spawned; each worker keeps its compiled fit shapes for 20 demos.
+    # JAX is not fork-safe once started, so the workers are spawned.
     with get_context("spawn").Pool(args.workers, maxtasksperchild=20) as pool:
         for done, line in enumerate(pool.imap_unordered(demo_job, jobs), 1):
             elapsed = time.perf_counter() - t_all

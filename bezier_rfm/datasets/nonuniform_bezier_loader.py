@@ -48,9 +48,10 @@ def make_windows(obs, fits, demo_ids):
         demo_ids (list): Demo indices, same order as obs.
 
     Returns:
-        dict: obs (N, 2, 53), pos (N, T_P, 3) in m, rot (N, T_P, 3, 3), grip (N, T_P), tau (N, T_P) in s, demo (N,), t (N,).
+        dict: obs (N, 2, 53), pos (N, T_P, 3) in m, rot (N, T_P, 3, 3), grip (N, T_P), tau (N, T_P) in s, demo (N,), t (N,),
+            valid_mask (N, T_P) bool.
     """
-    out = {k: [] for k in ("obs", "pos", "rot", "grip", "tau", "demo", "t")}
+    out = {k: [] for k in ("obs", "pos", "rot", "grip", "tau", "demo", "t", "valid_mask")}
     for o, fit, d in zip(obs, fits, demo_ids):
         n = len(o) - 1
         t = np.arange(n)
@@ -78,7 +79,8 @@ def make_windows(obs, fits, demo_ids):
         pos[:, KNOTS], rot[:, KNOTS], grip[:, KNOTS], tau[:, KNOTS] = q_p, q_r, q_g, tau_q
         pos[:, HANDLES], rot[:, HANDLES], grip[:, HANDLES], tau[:, HANDLES] = h_p, h_r, h_g, tau_h
         out["obs"].append(o[np.stack([np.maximum(t - 1, 0), t], 1)])
-        for k, v in (("pos", pos), ("rot", rot), ("grip", grip), ("tau", tau), ("demo", np.full(n, d)), ("t", t)):
+        for k, v in (("pos", pos), ("rot", rot), ("grip", grip), ("tau", tau), ("demo", np.full(n, d)), ("t", t),
+                     ("valid_mask", np.ones((n, T_P), bool))):
             out[k].append(v)
     return {k: np.concatenate(v) for k, v in out.items()}
 
@@ -87,25 +89,30 @@ def load_local_windows(fits_dir, obs, demo_ids):
     """Read the pre-packed tau0 = 0 local windows of each demo, unnormalized.
 
     Args:
-        fits_dir (Path): Directory of demo_<i>.hdf5 files from scripts/fit_local_windows.py.
+        fits_dir (Path): Directory of demo_<i>.hdf5 files from scripts/fit_local_windows.py or fit_local_windows_notail.py.
         obs (list): Per demo, observations (L, 53).
         demo_ids (list): Demo indices, same order as obs.
 
     Returns:
         dict: Same schema as make_windows.
     """
-    out = {k: [] for k in ("obs", "pos", "rot", "grip", "tau", "demo", "t")}
+    out = {k: [] for k in ("obs", "pos", "rot", "grip", "tau", "demo", "t", "valid_mask")}
     for o, d in zip(obs, demo_ids):
         with h5py.File(fits_dir / f"demo_{d}.hdf5", "r") as f:
             if (f.attrs["k"], f.attrs["m"], f.attrs["t_p"]) != (K, M, T_P):
                 raise ValueError(f"demo_{d}: k, m, t_p = {f.attrs['k']}, {f.attrs['m']}, {f.attrs['t_p']}, expected {K}, {M}, {T_P}")
             win = {k: f[k][()].astype(np.float64) for k in ("pos", "rot", "grip", "tau")}
-        n = len(o) - 1
-        if len(win["tau"]) != n:
-            raise ValueError(f"demo_{d}: {len(win['tau'])} windows, expected {n}")
+            n = len(win["tau"])
+            no_tail = bool(f.attrs.get("no_tail", False))
+            # Tail-free files drop the last anchors; s never decreases, so the kept anchors are the prefix 0 .. n - 1.
+            if no_tail and not (1 <= n <= len(o) - 1 and np.array_equal(f["t_idx"][()], np.arange(n))):
+                raise ValueError(f"demo_{d}: {n} windows with t_idx not 0 .. n - 1 (L = {len(o)})")
+            if not no_tail and n != len(o) - 1:
+                raise ValueError(f"demo_{d}: {n} windows, expected {len(o) - 1}")
+            valid = f["valid_mask"][()] if "valid_mask" in f else np.ones((n, T_P), bool)
         t = np.arange(n)
         out["obs"].append(o[np.stack([np.maximum(t - 1, 0), t], 1)])
-        for k, v in (*win.items(), ("demo", np.full(n, d)), ("t", t)):
+        for k, v in (*win.items(), ("demo", np.full(n, d)), ("t", t), ("valid_mask", valid)):
             out[k].append(v)
     return {k: np.concatenate(v) for k, v in out.items()}
 
@@ -127,7 +134,7 @@ def load_windows(fits_dir, obs, demo_ids):
 
 
 def fit_stats(obs, w):
-    """Fit the scales: one global obs scale, the range of all control positions, and per-token tau mean and std.
+    """Fit the scales over valid tokens: one global obs scale, the range of control positions, and per-token tau mean and std.
 
     Args:
         obs (list): Per demo, observations (L, 53).
@@ -136,11 +143,16 @@ def fit_stats(obs, w):
     Returns:
         NonUniformStats: Scales.
     """
-    pos = w["pos"].reshape(-1, 3)
-    std = w["tau"].std(0)
+    valid = w["valid_mask"]
+    pos = w["pos"][valid]
+    # Masked mean and std in the same operation order as np.mean / np.std, so an all-True mask gives the same bits.
+    count = valid.sum(0)
+    mean = np.where(valid, w["tau"], 0.0).sum(0) / count
+    dev = w["tau"] - mean
+    std = np.sqrt(np.where(valid, dev * dev, 0.0).sum(0) / count)
     # A constant token (tau(q[0]) = 0 in local windows) gets std 1, so its normalized value is 0, not NaN.
     return NonUniformStats(obs_scale=np.abs(np.concatenate(obs)).max(), pos_min=pos.min(0), pos_max=pos.max(0),
-                           tau_mean=w["tau"].mean(0), tau_std=np.where(std < 1e-8, 1.0, std))
+                           tau_mean=mean, tau_std=np.where(std < 1e-8, 1.0, std))
 
 
 def normalize(w, stats):

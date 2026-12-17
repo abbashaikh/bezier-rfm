@@ -84,7 +84,7 @@ def encode(x):
     return jnp.concatenate([x.pos, rot6, x.grip[..., None], x.tau[..., None]], -1)
 
 
-def loss(model, x0, x1, t, obs, fix_tau0=False):
+def loss(model, x0, x1, t, obs, fix_tau0=False, valid_mask=None):
     """Compute the per-window MSE of each tangent term and the prior-to-target rotation angles.
 
     Args:
@@ -94,12 +94,22 @@ def loss(model, x0, x1, t, obs, fix_tau0=False):
         t (jnp.ndarray): Flow times, shape (n,).
         obs (jnp.ndarray): Normalized observations, shape (n, 2, D).
         fix_tau0 (bool): Leave tau of token 1 (q[0]) out of the tau MSE.
+        valid_mask (jnp.ndarray | None): Tokens that enter the loss, shape (n, T_P) bool; None means all.
 
     Returns:
         tuple: Term MSEs (n, 4) in TERMS order and angles |omega| (n, T_P).
     """
     xt, u = geodesic(x0, x1, t)
     se = (model(encode(xt), obs, t) - u) ** 2
+    if valid_mask is not None:
+        # Causal attention: masked suffix tokens do not reach the valid prefix, so the mask removes them fully.
+        # jnp.where, not a product: a non-finite suffix value times 0 is still NaN.
+        m = jnp.asarray(valid_mask, bool)
+        tau_m = m & (jnp.arange(T_P) != 1) if fix_tau0 else m
+        mean = lambda x, mask: jnp.where(mask, x, 0.0).sum(1) / mask.sum(1)
+        terms = jnp.stack([mean(se[..., :3].mean(-1), m), mean(se[..., 3:6].mean(-1), m), mean(se[..., 6], m),
+                           mean(se[..., 7], tau_m)], -1)
+        return terms, jnp.linalg.norm(u[..., 3:6], axis=-1)
     if fix_tau0:
         tau_mse = (se[..., 7] * (jnp.arange(T_P) != 1)).sum(1) / (T_P - 1)
     else:
