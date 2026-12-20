@@ -104,6 +104,29 @@ def inspect_fit(actions_path):
                 "clamp_pct": float(100.0 * clamps / total_segs),
                 "knot_h": knot_h,
             }
+        if "local_windows" in data.attrs:
+            # Chained local tau0 = 0 windows (fit_local_windows.py --pack-chained): each call executes the first m
+            # segments of a fresh window, 13 m + 6 pose+time scalars (as in scripts/local_budget.py).
+            meta = json.loads(data.attrs["local_windows"])
+            c_val, m = float(meta["c"]), int(meta["m"])
+            family = "Local S-fit"
+            label = f"{family} c={c_val:g} K={meta['k']} m={m}" + ("" if meta["tail"] else " no-tail")
+            seg_rates, pt_rates = [], []
+            for name in demos:
+                calls = int(data[name].attrs["n_calls"])
+                dur = CONTROL_DT * len(data[name]["actions"])
+                seg_rates.append(m * calls / dur)
+                pt_rates.append((13 * m + 6) * calls / dur)
+            return {
+                "family": family,
+                "label": label,
+                "param": c_val,
+                "seg_per_s": float(np.median(seg_rates)),
+                "pose_t_scal_s": float(np.median(pt_rates)),
+                "tot_scal_s": None,
+                "clamp_pct": None,
+                "knot_h": None,
+            }
         if "bsp" in data.attrs:
             meta = json.loads(data.attrs["bsp"])
             variant = meta["variant"].upper()
@@ -265,6 +288,7 @@ def plot_pareto(entries, raw_entry, out_path):
         "BSP-9D": ("#9467bd", "D-", 2.0),
         "LieSpline-unw": ("#2ca02c", "v-", 2.0),
         "LieSpline-wt": ("#8c564b", "P--", 2.0),
+        "Local S-fit": ("#000000", "*-", 2.2),
     }
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.2), sharey="row")
     for row, (metric, title_m) in enumerate([("success_with_hold", "60-hold replay success (%)"), ("success_in_actions", "0-hold replay success (%)")]):
@@ -450,7 +474,7 @@ def main():
         for e in entries:
             e["vs_s"] = paired_stats(ref_s["runs"], e["runs"])
 
-    fam_order = {"S-fit": 0, "S-fit (h=0.10)": 0.5, "E-fit": 1, "E-fit (h=0.10)": 1.5, "BSP-9D": 2, "BSP-10D": 3, "LieSpline-unw": 4, "LieSpline-wt": 5}
+    fam_order = {"S-fit": 0, "S-fit (h=0.10)": 0.5, "E-fit": 1, "E-fit (h=0.10)": 1.5, "BSP-9D": 2, "BSP-10D": 3, "LieSpline-unw": 4, "LieSpline-wt": 5, "Local S-fit": 6}
     entries.sort(key=lambda e: (fam_order.get(e["fit"]["family"], 9), e["fit"]["pose_t_scal_s"]))
 
     args.out_dir.mkdir(parents=True, exist_ok=True)

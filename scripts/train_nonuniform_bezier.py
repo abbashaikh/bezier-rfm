@@ -22,20 +22,19 @@ import numpy as np
 from flax import nnx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from train_uniform_bezier import ANGLE_BINS, init_wandb, load_resume, save_resume
 
 from bezier_rfm.datasets import nonuniform_bezier_loader as nb
-from bezier_rfm.datasets import window_loader as wl
-from bezier_rfm.datasets.uniform_bezier_loader import load_obs
+from bezier_rfm.datasets.demos import load_obs
+from bezier_rfm.datasets.split import load_stats, save_stats, val_demos
 from bezier_rfm.flow_matching import nonuniform_bezier as nub
 from bezier_rfm.models.chunk_transformer import ChunkTransformer
-from bezier_rfm.training import decay_mask, make_block, save_checkpoint
+from bezier_rfm.training import ANGLE_BINS, decay_mask, init_wandb, load_resume, make_block, save_checkpoint, save_resume, take
 
 
 class Probe:
     """Fixed windows, flow times and prior draws for the offline loss and the sampled timing metrics of one window set."""
 
-    def __init__(self, idx, n, n_sample, seed, fix_tau0=False, valid_mask=None):
+    def __init__(self, idx, n, n_sample, seed, valid_mask=None):
         """Draw the fixed probe of a set.
 
         Args:
@@ -43,7 +42,6 @@ class Probe:
             n (int): Number of loss draws.
             n_sample (int): Number of sampled windows.
             seed (int): Seed of the fixed choice.
-            fix_tau0 (bool): Prior draws with tau of token 1 set to 0.
             valid_mask (np.ndarray | None): Valid tokens of all windows, shape (N, T_P) bool; None means all.
         """
         rng = np.random.default_rng(seed)
@@ -52,9 +50,9 @@ class Probe:
         self.mask = None if valid_mask is None else valid_mask[rows]
         # Stratified flow times: every tenth of [0, 1] gets n / 10 draws.
         self.t = jnp.asarray((np.arange(n) % 10 + rng.random(n)) / 10, jnp.float32)
-        self.x0 = nub.sample_prior(jax.random.PRNGKey(seed + 100), n, fix_tau0)
+        self.x0 = nub.sample_prior(jax.random.PRNGKey(seed + 100), n)
         self.sample_rows = rng.choice(idx, n_sample, replace=False) if n_sample < len(idx) else np.asarray(idx)
-        self.sample_x0 = nub.sample_prior(jax.random.PRNGKey(seed + 200), len(self.sample_rows), fix_tau0)
+        self.sample_x0 = nub.sample_prior(jax.random.PRNGKey(seed + 200), len(self.sample_rows))
         self.sample_mask = np.ones((len(self.sample_rows), nub.T_P), bool) if valid_mask is None else valid_mask[self.sample_rows]
 
 
@@ -64,10 +62,10 @@ def _probe_se(model, x0, x1, t, obs):
     return (model(nub.encode(xt), obs, t) - u) ** 2, jnp.linalg.norm(u[..., 3:6], axis=-1)
 
 
-_probe_sample = jax.jit(nub.sample, static_argnums=(3, 4))
+_probe_sample = jax.jit(nub.sample, static_argnums=3)
 
 
-def offline_loss(model, data, probe, weights, fix_tau0=False):
+def offline_loss(model, data, probe, weights):
     """Compute the term MSEs, their weighted total and the rotation MSE per angle bin on a probe.
 
     Args:
@@ -75,21 +73,21 @@ def offline_loss(model, data, probe, weights, fix_tau0=False):
         data (tuple): Device targets (NonUniformState) and observations (N, 2, 53) of all windows.
         probe (Probe): Fixed windows, flow times and prior draws.
         weights (np.ndarray): Term weights in TERMS order, shape (4,).
-        fix_tau0 (bool): Leave tau of token 1 out of the tau MSE.
 
     Returns:
         dict: Scalar losses.
     """
     x1, obs = data
-    se, theta = (np.asarray(a) for a in _probe_se(model, probe.x0, wl.take(x1, probe.rows), probe.t, obs[probe.rows]))
+    se, theta = (np.asarray(a) for a in _probe_se(model, probe.x0, take(x1, probe.rows), probe.t, obs[probe.rows]))
     if probe.mask is None:
-        tau_tokens = np.arange(nub.T_P) != 1 if fix_tau0 else slice(None)
+        # tau of token 1 is always 0, so it is left out of the tau MSE.
+        tau_tokens = np.arange(nub.T_P) != 1
         terms = np.array([se[..., 0:3].mean(), se[..., 3:6].mean(), se[..., 6].mean(), se[:, tau_tokens, 7].mean()])
         valid = np.ones(theta.shape, bool)
     else:
         # Mean over the valid tokens of the probe; masked suffix tokens have no target.
         valid = probe.mask
-        tau_valid = valid & (np.arange(nub.T_P) != 1) if fix_tau0 else valid
+        tau_valid = valid & (np.arange(nub.T_P) != 1)
         terms = np.array([se[valid, 0:3].mean(), se[valid, 3:6].mean(), se[valid, 6].mean(), se[tau_valid, 7].mean()])
     out = {f"loss/{name}": float(v) for name, v in zip(nub.TERMS, terms)}
     out["loss/total"] = float(terms @ weights)
@@ -100,7 +98,7 @@ def offline_loss(model, data, probe, weights, fix_tau0=False):
     return out
 
 
-def sampled_timing(model, obs, tau_true, probe, stats, nfe, fix_tau0=False):
+def sampled_timing(model, obs, tau_true, probe, stats, nfe):
     """Sample windows and compare their times with the ground truth.
 
     Args:
@@ -110,13 +108,12 @@ def sampled_timing(model, obs, tau_true, probe, stats, nfe, fix_tau0=False):
         probe (Probe): Fixed sampled windows and prior draws.
         stats (NonUniformStats): Scales.
         nfe (int): Sampler steps.
-        fix_tau0 (bool): Keep tau of token 1 at 0 while sampling.
 
     Returns:
         dict: Scalar timing metrics.
     """
     rows = probe.sample_rows
-    x = _probe_sample(model, probe.sample_x0, obs[jnp.asarray(rows)], nfe, fix_tau0)
+    x = _probe_sample(model, probe.sample_x0, obs[jnp.asarray(rows)], nfe)
     tau = nb.unnormalize_tau(np.asarray(x.tau), stats)
     true = tau_true[rows]
     _, _, n, raw = nb.plan_steps(tau)
@@ -170,8 +167,6 @@ def main():
     demo_ids = cfg.get("demos") or list(range(n_demos))
     obs = load_obs(cfg["data"], demo_ids)
     w = nb.load_windows(Path(cfg["fits_dir"]), obs, demo_ids)
-    # Local tau0 = 0 windows have a constant tau(q[0]); it is held at 0 in the prior, loss and sampler.
-    fix_tau0 = bool(np.all(w["tau"][:, 1] == 0.0))
     # Tail-free windows mask their post-end suffix tokens; all-True masks keep the unmasked loss path.
     use_valid_mask = bool(not np.all(w["valid_mask"]))
     valid_mask = w["valid_mask"] if use_valid_mask else None
@@ -179,28 +174,28 @@ def main():
     weights = np.asarray(cfg["loss_weights"], np.float32)
     if weights.shape != (len(nub.TERMS),) or (weights < 0).any() or weights.sum() <= 0:
         raise SystemExit(f"loss_weights must be {len(nub.TERMS)} non-negative values with a positive sum")
-    val = wl.val_demos(n_demos, cfg["val_ratio"], cfg["split_seed"])
+    val = val_demos(n_demos, cfg["val_ratio"], cfg["split_seed"])
     if args.resume:
-        stats, saved_val = wl.load_stats(run_dir / "stats.json", cls=nub.NonUniformStats)
+        stats, saved_val = load_stats(run_dir / "stats.json", cls=nub.NonUniformStats)
         if not np.array_equal(saved_val, val):
             raise SystemExit("the validation demos differ from stats.json")
     else:
         run_dir.mkdir(parents=True, exist_ok=True)
-        wl.save_stats(run_dir / "stats.json", nb.fit_stats(obs, w), val)
-        stats, _ = wl.load_stats(run_dir / "stats.json", cls=nub.NonUniformStats)
+        save_stats(run_dir / "stats.json", nb.fit_stats(obs, w), val)
+        stats, _ = load_stats(run_dir / "stats.json", cls=nub.NonUniformStats)
     ch = nb.normalize(w, stats)
     is_val = np.isin(ch["demo"], val)
     tr_idx, va_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val)
     data = jax.device_put((nub.NonUniformState(ch["pos"], ch["rot"], ch["grip"], ch["tau"]), ch["obs"]))
     # A demo subset without validation demos (local smoke test) has no val probe.
-    probes = {name: Probe(idx, cfg["probe_draws"], cfg["probe_sample_draws"], seed, fix_tau0, valid_mask)
+    probes = {name: Probe(idx, cfg["probe_draws"], cfg["probe_sample_draws"], seed, valid_mask)
               for name, idx, seed in (("val", va_idx, 1), ("trainset", tr_idx, 2)) if len(idx)}
     if not args.resume:
         cfg.update({"val_demos": val.tolist(), "n_train_chunks": len(tr_idx), "n_val_chunks": len(va_idx),
-                    "wandb_id": secrets.token_hex(4), "fix_tau0": fix_tau0, "use_valid_mask": use_valid_mask})
+                    "wandb_id": secrets.token_hex(4), "use_valid_mask": use_valid_mask})
         (run_dir / "config.json").write_text(json.dumps(cfg, indent=1))
     print(f"validation demos {val.tolist()}; {len(tr_idx)} training and {len(va_idx)} validation windows; "
-          f"loss weights {cfg['loss_weights']}, fix_tau0 {fix_tau0}, valid mask {use_valid_mask}", flush=True)
+          f"loss weights {cfg['loss_weights']}, valid mask {use_valid_mask}", flush=True)
 
     # ---- model, optimizer, loss
     def build(rngs):
@@ -217,10 +212,9 @@ def main():
         ki, k0, kt = jax.random.split(key, 3)
         # Batch indices are drawn inside the scan from the training windows on the device.
         idx = tr_dev[jax.random.randint(ki, (cfg["batch"],), 0, tr_dev.shape[0])]
-        x0 = nub.sample_prior(k0, cfg["batch"], fix_tau0)
+        x0 = nub.sample_prior(k0, cfg["batch"])
         vm = None if mask_all is None else mask_all[idx]
-        terms, theta = nub.loss(m, x0, wl.take(x1_all, idx), jax.random.uniform(kt, (cfg["batch"],)), obs_all[idx],
-                                fix_tau0, vm)
+        terms, theta = nub.loss(m, x0, take(x1_all, idx), jax.random.uniform(kt, (cfg["batch"],)), obs_all[idx], vm)
         terms = terms.mean(0)
         near_pi = theta > np.pi - 1e-2
         if vm is None:
@@ -270,9 +264,9 @@ def main():
             nnx.update(ema_model, ema)
             t0 = time.time()
             for name, probe in probes.items():
-                rec.update({f"{name}/{k}": v for k, v in offline_loss(ema_model, data, probe, weights, fix_tau0).items()})
+                rec.update({f"{name}/{k}": v for k, v in offline_loss(ema_model, data, probe, weights).items()})
                 rec.update({f"{name}_{k}": v for k, v in
-                            sampled_timing(ema_model, obs_all, w["tau"], probe, stats, cfg["nfe"], fix_tau0).items()})
+                            sampled_timing(ema_model, obs_all, w["tau"], probe, stats, cfg["nfe"]).items()})
             save_checkpoint(run_dir, jax.device_get(ema), name=f"ema_{step:07d}.pkl")
             save_resume(run_dir / "resume.pkl", carry, b + 1)
             line += "".join(f" | {name} loss {rec[f'{name}/loss/total']:.4f} tau {rec[f'{name}/loss/tau']:.4f} "

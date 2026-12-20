@@ -4,7 +4,7 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
-from bezier_rfm.models.velocity_mlp import posemb_sincos
+from bezier_rfm.models.layers import posemb_sincos
 
 
 class Conv1dBlock(nnx.Module):

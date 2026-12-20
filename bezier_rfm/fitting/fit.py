@@ -6,12 +6,11 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
-from bezier_rfm.fitting import so3
+from bezier_rfm.fitting import CONTROL_DT, so3
 from bezier_rfm.fitting.bezier import Controls, decode, knot_times, segment_controls
 
 # Per-coordinate bound on a local rotation step, so that each step is at most 0.5 rad.
 ROT_BOUND = 0.5 / np.sqrt(2)
-CONTROL_DT = 0.05
 TRF_OPTIONS = {"method": "trf", "loss": "linear", "x_scale": "jac", "ftol": 1e-10, "xtol": 1e-10, "gtol": 1e-8, "max_nfev": 1000}
 
 
@@ -215,26 +214,3 @@ def initialize(p, r, events, h, ks, t0=0.0):
     h_pos = q_pos + step[:, :3]
     h_rot = q_rot @ Rotation.from_rotvec(step[:, 3:]).as_matrix()
     return Controls(q_pos, q_rot, h_pos, h_rot)
-
-
-def position_lstsq(c, h, t, p):
-    """Solve the position part of the fit in closed form; it is linear in the free positions.
-
-    Args:
-        c (Controls): Controls that supply q_0, q_K and the rotations.
-        h (np.ndarray): Segment durations in s, shape (K,).
-        t (np.ndarray): Sample times without the two endpoints, shape (M,).
-        p (np.ndarray): Target positions, shape (M, 3).
-
-    Returns:
-        np.ndarray: Optimal free positions in the order of split_free, shape (2K, 3).
-    """
-    free_pos, free_rot = split_free(c)
-    ends_pos = np.stack([c.q_pos[0], c.q_pos[-1]])
-    ends_rot = np.stack([c.q_rot[0], c.q_rot[-1]])
-    decoded = lambda x: decode(join_free(x, free_rot, ends_pos, ends_rot), h, t)[0].ravel()
-    zero = np.zeros_like(free_pos)
-    # The decoded positions are affine in the free positions, so this Jacobian is exact.
-    a = np.asarray(jax.jacfwd(decoded)(zero)).reshape(-1, zero.size)
-    x = np.linalg.lstsq(a, p.ravel() - np.asarray(decoded(zero)), rcond=None)[0]
-    return x.reshape(zero.shape)

@@ -3,7 +3,7 @@
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-CONTROL_DT = 0.05
+from bezier_rfm.fitting import CONTROL_DT
 
 
 def end_velocity(actions, n_end=3):

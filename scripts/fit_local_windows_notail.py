@@ -10,7 +10,7 @@ for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUME
 os.environ.setdefault("XLA_FLAGS", "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1")
 
 import argparse
-import sys
+import json
 import time
 from multiprocessing import get_context
 from pathlib import Path
@@ -20,135 +20,15 @@ import jax
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fit_gripper import ramp  # noqa: E402
-from fit_local_windows import GRIP_REG, MAX_STEPS, decode_windows, fit_grip_controls, pose_at, speed_clock, window_errors  # noqa: E402
+# The fits run in float64 (this was set before through the fit_local_windows import).
+jax.config.update("jax_enable_x64", True)
 
-from bezier_rfm.fitting.fit import CONTROL_DT, fit, initialize  # noqa: E402
+from bezier_rfm.fitting import CONTROL_DT  # noqa: E402
+from bezier_rfm.fitting.gripper import ramp  # noqa: E402
+from bezier_rfm.fitting.local_windows import (GRIP_REG, MAX_STEPS, decode_notail, fit_window_notail,  # noqa: E402
+                                              load_demo_notail, window_errors)
 
 GRIP_WARN = 5.0  # |grip| above this flags an ill-conditioned gripper fit
-
-
-def load_demo_notail(actions_path, start_path, name, c, h_min):
-    """Build the rest-start actions without a tail and their S-fit clock.
-
-    Args:
-        actions_path (str): Raw absolute-action file.
-        start_path (str): Rest-start file whose actions[0, :6] is the start pose.
-        name (str): Demo name.
-        c (float): Clock constant.
-        h_min (float): Shortest segment, s.
-
-    Returns:
-        tuple: Actions (L + 1, 7), clock s (L + 1,), raw length L.
-    """
-    with h5py.File(actions_path, "r") as f:
-        raw = f[f"data/{name}/actions"][:]
-    with h5py.File(start_path, "r") as f:
-        start = f[f"data/{name}/actions"][0]
-    full = np.concatenate([np.r_[start[:6], raw[0, 6]][None], raw])
-    return full, speed_clock(full, c, h_min), len(raw)
-
-
-def fit_grip_notail(t_idx, t_all, tk, g_ramp, grip_reg):
-    """Fit the gripper controls of one window, including the end handle G[k_valid].
-
-    Args:
-        t_idx (int): Anchor row.
-        t_all (np.ndarray): Row times, shape (A,).
-        tk (np.ndarray): Knot times from the anchor, shape (k_valid + 1,).
-        g_ramp (np.ndarray): Gripper ramp of rows 1 .. A - 1, shape (A - 1,).
-        grip_reg (float): Ridge weight per control.
-
-    Returns:
-        tuple: Knot values g, shape (k_valid + 1,), and handles G, shape (k_valid + 1,).
-    """
-    t_now, h, fix_h0 = t_all[t_idx], np.diff(tk), t_idx == 0
-    # Same rows and prior as fit_local_windows.fit_grip.
-    lo = t_now + 1e-9 if fix_h0 else t_now - 1e-9
-    g_rows = np.flatnonzero((t_all >= lo) & (t_all <= t_now + tk[-1] + 1e-9))
-    t_ctrl = np.r_[tk, tk + np.r_[h, h[-1]] / 3.0] + t_now
-    prior = np.interp(t_ctrl, t_all[1:], g_ramp)
-    return fit_grip_controls(h, t_all[g_rows] - t_now, g_ramp[g_rows - 1], fix_h0, prior, grip_reg)
-
-
-def fit_window(t_idx, k_valid, t_all, s, p, r, g_ramp, k, reg_weight, grip_reg):
-    """Fit one tau0 = 0 window with k_valid segments and pack it into T_P = 2K + 2 tokens with a valid mask.
-
-    Args:
-        t_idx (int): Anchor row.
-        k_valid (int): Real segments in the window, 1 .. K.
-        t_all (np.ndarray): Row times, shape (A,).
-        s (np.ndarray): Clock, shape (A,).
-        p (np.ndarray): Positions, shape (A, 3).
-        r (np.ndarray): Rotations, shape (A, 3, 3).
-        g_ramp (np.ndarray): Gripper ramp of rows 1 .. A - 1, shape (A - 1,).
-        k (int): Segments per window K.
-        reg_weight (float): Endpoint-acceleration penalty of fit.
-        grip_reg (float): Ridge weight per gripper control.
-
-    Returns:
-        tuple: pos (T_P, 3), rot (T_P, 3, 3), grip (T_P,), tau (T_P,), h (K,), valid mask (T_P,), fit diagnostics dict.
-    """
-    t_now = t_all[t_idx]
-    tk = np.r_[0.0, np.interp(s[t_idx] + np.arange(1, k_valid + 1), s, t_all) - t_now]
-    h = np.diff(tk)
-    t_end = t_now + tk[-1]
-    j_end = int(np.searchsorted(t_all, t_end - 1e-9, side="left"))
-    rows = np.flatnonzero((t_all > t_now + 1e-9) & (t_all < t_end - 1e-9))
-    fix_h0 = t_idx == 0
-
-    c0 = initialize(p[t_idx:j_end + 1], r[t_idx:j_end + 1], [], h, (k_valid,), 0.0)
-    c0.q_pos[-1], c0.q_rot[-1] = pose_at(p, r, t_all, t_end)
-    c, diag = fit(c0, h, t_all[rows] - t_now, p[rows], r[rows], len(rows) + 2, fix_h0=fix_h0, reg_weight=reg_weight)
-    g, big_g = fit_grip_notail(t_idx, t_all, tk, g_ramp, grip_reg)
-
-    t_p = 2 * k + 2
-    # A full window drops H1[K]; a partial window keeps H1[k_valid], timed with h[k_valid] := h[k_valid - 1] (rho = 1).
-    n_h = k if k_valid == k else k_valid + 1
-    n_valid = 2 * n_h + 2 if k_valid == k else 2 * n_h + 1
-    # Masked suffix slots repeat q[k_valid] and its time, so every value stays finite.
-    pos, rot = np.repeat(c.q_pos[-1:], t_p, 0), np.repeat(c.q_rot[-1:], t_p, 0)
-    grip, tau = np.full(t_p, g[-1]), np.full(t_p, tk[-1])
-    # Incoming handle H2[-1]: reflection of H1[0] across q[0]; Exp(-Log(A)) = A^T, so R = q H^T q.
-    pos[0], rot[0] = 2 * c.q_pos[0] - c.h_pos[0], c.q_rot[0] @ c.h_rot[0].T @ c.q_rot[0]
-    grip[0], tau[0] = 2 * g[0] - big_g[0], -h[0] / 3.0
-    knots, handles = slice(1, 2 * k_valid + 2, 2), slice(2, 2 * n_h + 1, 2)
-    pos[knots], rot[knots], grip[knots], tau[knots] = c.q_pos, c.q_rot, g, tk
-    pos[handles], rot[handles], grip[handles] = c.h_pos[:n_h], c.h_rot[:n_h], big_g[:n_h]
-    tau[handles] = tk[:n_h] + np.r_[h, h[-1]][:n_h] / 3.0
-    h_out = np.zeros(k)
-    h_out[:k_valid] = h
-    return pos, rot, grip, tau, h_out, np.arange(t_p) < n_valid, diag
-
-
-def decode_notail(pos, rot, grip, tau, k_valid, m):
-    """Decode packed windows, partial ones included, at the MAX_STEPS ticks after their anchor.
-
-    Args:
-        pos (np.ndarray): Token positions, shape (N, T_P, 3).
-        rot (np.ndarray): Token rotations, shape (N, T_P, 3, 3).
-        grip (np.ndarray): Gripper tokens, shape (N, T_P).
-        tau (np.ndarray): Token times in s, shape (N, T_P).
-        k_valid (np.ndarray): Real segments per window, shape (N,).
-        m (int): Executed segments per window.
-
-    Returns:
-        tuple: Positions (N, MAX_STEPS, 3), rotations (N, MAX_STEPS, 3, 3), gripper (N, MAX_STEPS), n_plan (N,).
-    """
-    knots = np.arange(1, tau.shape[1], 2)
-    k = len(knots) - 1
-    h = np.diff(tau[:, knots], axis=1)
-    seg = np.arange(k)[None]
-    # Decode only: h[k_valid:] := h[k_valid - 1] gives rho = 1 at q[k_valid], so the fitted H1[k_valid] decodes exactly.
-    h_dec = np.where(seg < k_valid[:, None], h, h[np.arange(len(h)), k_valid - 1][:, None])
-    tau_dec = tau.copy()
-    tau_dec[:, knots] = np.c_[np.zeros(len(h)), np.cumsum(h_dec, axis=1)]
-    p_hat, r_hat, g_hat, n_plan = decode_windows(pos, rot, grip, tau_dec, m)
-    # Ticks past the real segments decode dummy controls; cut n_plan at min(m, k_valid).
-    t_exec = (h_dec * (seg < np.minimum(m, k_valid)[:, None])).sum(1)
-    n_real_plan = np.clip(np.floor(t_exec / CONTROL_DT + 1e-6).astype(int), 1, MAX_STEPS)
-    return p_hat, r_hat, g_hat, np.minimum(n_plan, n_real_plan)
 
 
 def demo_job(job):
@@ -171,7 +51,7 @@ def demo_job(job):
     k_full = np.floor(s[-1] - s[:n_real - 1] + 1e-9).astype(int)
     t_idx = np.flatnonzero(k_full >= 1)
     k_valid = np.minimum(k, k_full[t_idx]).astype(np.int32)
-    windows = [fit_window(i, kv, t_all, s, p_all, r_all, g_ramp, k, reg_weight, grip_reg) for i, kv in zip(t_idx, k_valid)]
+    windows = [fit_window_notail(i, kv, t_all, s, p_all, r_all, g_ramp, k, reg_weight, grip_reg) for i, kv in zip(t_idx, k_valid)]
     pos, rot, grip, tau, h, valid_mask = (np.stack([w[i] for w in windows]) for i in range(6))
     diags = [w[6] for w in windows]
 
@@ -233,6 +113,10 @@ def pack_chained(out_dir, actions_path, out, m):
     with h5py.File(temporary, "w") as g:
         data = g.create_group("data")
         data.attrs["env_args"] = env_args
+        with h5py.File(files[0], "r") as f:
+            # Read by exp1_report.py to label the screen and compute the executed-chunk budget.
+            data.attrs["local_windows"] = json.dumps({"c": float(f.attrs["c"]), "k": int(f.attrs["k"]), "m": m,
+                                                      "h_min": float(f.attrs["h_min"]), "tail": False})
         for path in files:
             with h5py.File(path, "r") as f:
                 pos, rot, grip, tau, k_valid = (f[key][()] for key in ("pos", "rot", "grip", "tau", "k_valid"))
@@ -259,7 +143,9 @@ def pack_chained(out_dir, actions_path, out, m):
             w, j = idx[:, 0], idx[:, 1]
             actions = np.concatenate([p_hat[w, j], Rotation.from_matrix(r_hat[w, j]).as_rotvec(),
                                       np.where(g_hat[w, j] > 0.0, 1.0, -1.0)[:, None]], axis=1)
-            data.create_group(path.stem).create_dataset("actions", data=actions)
+            group = data.create_group(path.stem)
+            group.create_dataset("actions", data=actions)
+            group.attrs["n_calls"] = len(np.unique(w))
             print(f"{path.stem}: {n_real} actions from {len(np.unique(w))} windows, {held} held", flush=True)
     os.replace(temporary, out)
     print(f"Wrote {out}")

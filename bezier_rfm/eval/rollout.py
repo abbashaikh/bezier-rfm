@@ -6,8 +6,7 @@ import multiprocessing as mp
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from bezier_rfm.datasets.windows import OBS_KEYS
-from bezier_rfm.policy.executor import Executor
+from bezier_rfm.datasets.demos import OBS_KEYS
 
 
 def env_worker(conn, env_args, source):
@@ -76,8 +75,7 @@ def pad_requests(requests, size):
     return requests + [requests[-1]] * (size - len(requests))
 
 
-def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=False, m=1, rest_start=False,
-              executor_cls=Executor):
+def run_group(conns, jobs, policy, batch_size, hold, max_steps, executor_cls, stop_on_success=False, m=1, rest_start=False):
     """Run one group of episodes in lockstep, one per environment.
 
     Args:
@@ -90,7 +88,8 @@ def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=
         stop_on_success (bool): End an episode at its first success.
         m (int): Segments executed per window.
         rest_start (bool): Executor timing of rest-start fits (command i at t = 0.05 (i + 1)).
-        executor_cls (type): Executor class; its optional extra_request() adds keys to each window request.
+        executor_cls (type): Executor class with obs_frames(), step() and q_pos, q_rot, v; its optional extra_request()
+            adds keys to each window request.
 
     Returns:
         list: Per episode: success, first success step, steps, calls, executed actions (S, 7), achieved grip-site poses
@@ -164,7 +163,7 @@ def run_group(conns, jobs, policy, batch_size, hold, max_steps, stop_on_success=
 
 
 def rollout(env_args, source, jobs, policy, n_envs=10, batch_size=16, hold=60, max_steps=None, stop_on_success=False,
-            m=1, rest_start=False, executor_cls=Executor):
+            m=1, rest_start=False, *, executor_cls):
     """Run all episodes in groups of n_envs lockstep environments.
 
     Args:
@@ -198,8 +197,8 @@ def rollout(env_args, source, jobs, policy, n_envs=10, batch_size=16, hold=60, m
     try:
         for start in range(0, len(jobs), n):
             group = jobs[start:start + n]
-            results += run_group(conns[:len(group)], group, policy, batch_size, hold, max_steps, stop_on_success, m, rest_start,
-                                 executor_cls)
+            results += run_group(conns[:len(group)], group, policy, batch_size, hold, max_steps, executor_cls, stop_on_success, m,
+                                 rest_start)
             print(f"Finished {len(results)} of {len(jobs)} episodes", flush=True)
     finally:
         for conn in conns:

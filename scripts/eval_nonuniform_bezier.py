@@ -6,7 +6,7 @@ Run from the repo root, next to scripts/train_nonuniform_bezier.py (same --run):
     uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/h56 --steps 1900000    # one checkpoint
     uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/h56 --max-steps 1000 --wandb disabled   # to eval_steps1000.jsonl
     uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/h56 --summary          # Best and Last-10 of the saved results
-    uv run python scripts/eval_nonuniform_bezier.py --oracle 0                               # replay the demo_0 fit tokens (Stage 1b)
+    uv run python scripts/eval_nonuniform_bezier.py --oracle 0                               # replay the demo_0 local windows (no model)
 Runaway diagnosis on one checkpoint (per-step and per-call record in <results stem>_<step>.npz), uncapped and capped:
     uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier --steps 1748000 --max-steps 1000 --n-test 200 --save-calls --wandb disabled
     uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier --steps 1748000 --max-steps 1000 --n-test 200 --save-calls --max-exec 8 --wandb disabled
@@ -30,69 +30,22 @@ from flax import nnx
 from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from eval_uniform_bezier import init_wandb, jerk, summary, to_metres, tracking_gap
 
 from bezier_rfm.datasets import nonuniform_bezier_loader as nb
-from bezier_rfm.datasets import window_loader as wl
-from bezier_rfm.datasets.uniform_bezier_loader import load_obs
+from bezier_rfm.datasets.demos import load_obs
+from bezier_rfm.datasets.split import load_stats
+from bezier_rfm.eval.metrics import init_wandb_eval, jerk, summary, tracking_gap
 from bezier_rfm.eval.rollout import rollout
-from bezier_rfm.fitting import bezier, gripper
+from bezier_rfm.fitting import bezier
+from bezier_rfm.fitting.local_windows import decode_windows
 from bezier_rfm.flow_matching import chunk
 from bezier_rfm.flow_matching import nonuniform_bezier as nub
 from bezier_rfm.models.chunk_transformer import ChunkTransformer
+from bezier_rfm.policy.executor import NonUniformBezierExecutor
 from bezier_rfm.training import load_params
 
 ROOT = Path("data/robomimic/datasets/tool_hang/ph")
 DT = nb.DT
-
-
-class NonUniformBezierExecutor:
-    """Execute the decoded steps of each chunk (1 .. MAX_STEPS): decoded step i (t + 0.05 (i + 1)) is sent at step k + i."""
-
-    def __init__(self, q0_pos, q0_rot, v0=None, m=1, rest_start=False):
-        """Start an episode; the start pose and velocity are kept for the rollout interface only.
-
-        Args:
-            q0_pos (np.ndarray): Start position, shape (3,).
-            q0_rot (np.ndarray): Start rotation, shape (3, 3).
-            v0 (np.ndarray): Start velocity, shape (6,); None means rest.
-            m (int): Unused (rollout interface).
-            rest_start (bool): Unused (rollout interface).
-        """
-        self.q_pos, self.q_rot = np.asarray(q0_pos, float), np.asarray(q0_rot, float)
-        self.v = np.zeros(6) if v0 is None else np.asarray(v0, float)
-        self.k = 0
-
-    def obs_frames(self):
-        """Return the observation indices [k - 1, k] (clipped at 0), as the training windows.
-
-        Returns:
-            tuple: Frame indices (2,) and obs_dt (0.0).
-        """
-        return np.array([max(self.k - 1, 0), self.k]), 0.0
-
-    def extra_request(self):
-        """Add the current step to each request (used by the oracle).
-
-        Returns:
-            dict: step (int).
-        """
-        return {"step": self.k}
-
-    def step(self, window, last=False):
-        """Take all decoded steps of a chunk and move k by their number.
-
-        Args:
-            window (dict): actions, shape (n, 7).
-            last (bool): Unused (rollout interface).
-
-        Returns:
-            tuple: Command indices (n,) and absolute actions (n, 7).
-        """
-        actions = np.asarray(window["actions"], float)
-        idx = np.arange(self.k, self.k + len(actions))
-        self.k += len(actions)
-        return idx, actions
 
 
 decode_jit = jax.jit(nb.decode_steps, static_argnames="m")
@@ -138,11 +91,11 @@ def log_entry(pos, rot, grip, h, tau0, raw, tau, n_plan, cap, stats):
     Returns:
         tuple: (pos (T_P, 3) in m, rot, grip, h, tau0, raw, tau, planned steps, executed steps).
     """
-    return (to_metres(pos, stats), np.asarray(rot, np.float64), np.asarray(grip, np.float64), h, tau0, raw,
+    return (nb.unnormalize_pos(pos, stats), np.asarray(rot, np.float64), np.asarray(grip, np.float64), h, tau0, raw,
             np.asarray(tau, np.float64), int(n_plan), int(min(n_plan, cap)))
 
 
-def make_policy(model, stats, nfe, key, log, cap=nb.MAX_STEPS, m=nb.M, fix_tau0=False):
+def make_policy(model, stats, nfe, key, log, cap=nb.MAX_STEPS, m=nb.M):
     """Build the rollout policy: one sampled chunk per request, plus a log of inference times.
 
     Args:
@@ -153,14 +106,13 @@ def make_policy(model, stats, nfe, key, log, cap=nb.MAX_STEPS, m=nb.M, fix_tau0=
         log (dict): Filled per (demo, call) with the log_entry record of the executed chunk.
         cap (int): Most executed steps per call.
         m (int): Executed segments per call.
-        fix_tau0 (bool): Hold tau of token 1 at 0 (runs trained on local tau0 = 0 windows).
 
     Returns:
         tuple: policy(requests) -> list of {"actions": (n_i, 7)}, and the list of call times in s.
     """
     @jax.jit
     def run(model, obs, key):
-        return nub.sample(model, nub.sample_prior(key, obs.shape[0], fix_tau0), obs / stats.obs_scale, nfe, fix_tau0)
+        return nub.sample(model, nub.sample_prior(key, obs.shape[0]), obs / stats.obs_scale, nfe)
 
     times, calls = [], [0]
 
@@ -330,7 +282,7 @@ def save_calls(path, jobs, results, chunks, cont):
     print(f"wrote {path}", flush=True)
 
 
-def evaluate(path, model, stats, args, env_args, nfe, calls_path=None, fix_tau0=False):
+def evaluate(path, model, stats, args, env_args, nfe, calls_path=None):
     """Run all test and training-start episodes for one checkpoint.
 
     Args:
@@ -341,7 +293,6 @@ def evaluate(path, model, stats, args, env_args, nfe, calls_path=None, fix_tau0=
         env_args (str): Environment metadata (absolute OSC controller).
         nfe (int): Sampler steps.
         calls_path (Path): If given, the per-step and per-call record is written there (save_calls).
-        fix_tau0 (bool): Hold tau of token 1 at 0 while sampling.
 
     Returns:
         dict: Scalar results of the checkpoint.
@@ -349,7 +300,7 @@ def evaluate(path, model, stats, args, env_args, nfe, calls_path=None, fix_tau0=
     load_params(model, path)
     model.eval()
     log = {}
-    policy, times = make_policy(model, stats, nfe, jax.random.PRNGKey(args.seed), log, args.max_exec, args.m, fix_tau0)
+    policy, times = make_policy(model, stats, nfe, jax.random.PRNGKey(args.seed), log, args.max_exec, args.m)
     jobs = [{"demo": args.test_seed + i, "kind": "test"} for i in range(args.n_test)]
     jobs += [{"demo": f"demo_{i}", "kind": "train"} for i in range(args.n_train)]
     t0 = time.time()
@@ -377,7 +328,7 @@ def evaluate(path, model, stats, args, env_args, nfe, calls_path=None, fix_tau0=
 
 
 def oracle(args, cfg, env_args):
-    """Replay the fit tokens of one demo through the evaluator's planning, decode and executor, and check the commands.
+    """Replay the local tau0 = 0 windows of one demo through the evaluator's planning, decode and executor, and check them.
 
     Args:
         args (Namespace): Command-line arguments.
@@ -390,43 +341,47 @@ def oracle(args, cfg, env_args):
     d = args.oracle
     fits_dir = Path(args.fits_dir or cfg["fits_dir"])
     obs = load_obs(cfg["data"], [d])
-    # One repeated observation row adds the window at t = L - 1, so a call at the last real step has tokens too.
-    w = nb.make_windows([np.concatenate([obs[0], obs[0][-1:]])], nb.load_fits(fits_dir, [d]), [d])
+    w = nb.load_windows(fits_dir, obs, [d])
     stats = nb.fit_stats(obs, w)
     wn = nb.normalize(w, stats)
     tau = nb.unnormalize_tau(wn["tau"], stats)
-    with h5py.File(fits_dir / f"demo_{d}_g0.hdf5", "r") as f:
-        fit_actions, n_real = f["actions"][()], int(f.attrs["n_real"])
-        fit_g, fit_big_g, h = f["grip_g"][()], f["grip_G"][()], f["h"][()]
+    # Reference: the fit-side decode of the window at each anchor (float64 tokens, no normalization).
+    p_ref, r_ref, g_ref, n_ref = decode_windows(w["pos"], w["rot"], w["grip"], w["tau"], nb.M)
+    n_win = len(w["t"])
     log = {}
 
     def policy(requests):
-        # Call at step k uses window row t = k of this demo.
-        t = np.array([r["step"] for r in requests])
+        # A call at step k uses the window anchored at row k; tau0 = 0 windows start at the current command.
+        t = np.minimum([r["step"] for r in requests], n_win - 1)
         actions, tau0, hh, raw, n = window_actions(wn["pos"][t], wn["rot"][t], wn["grip"][t], tau[t], stats)
         for i, r in enumerate(requests):
             log.setdefault((r["demo"], r["call"]), log_entry(wn["pos"][t[i]], wn["rot"][t[i]], wn["grip"][t[i]], hh[i],
                                                              tau0[i], raw[i], tau[t[i]], n[i], nb.MAX_STEPS, stats))
         return [{"actions": a} for a in actions]
 
+    n_steps = min(n_win, args.oracle_steps or n_win)
     jobs = [{"demo": f"demo_{d}", "kind": "train"}]
-    res = rollout(env_args, str(args.source), jobs, policy, n_envs=1, batch_size=1, max_steps=n_real,
+    res = rollout(env_args, str(args.source), jobs, policy, n_envs=1, batch_size=1, max_steps=n_steps,
                   executor_cls=NonUniformBezierExecutor)
     diag, _, _, _ = diagnostics(jobs, res, log)
-    a = res[0]["actions"][:n_real]
-    e_pos = np.abs(a[:, :3] - fit_actions[:n_real, :3]).max()
-    e_rot = (Rotation.from_rotvec(a[:, 3:6]).inv() * Rotation.from_rotvec(fit_actions[:n_real, 3:6])).magnitude().max()
-    g_ref = np.where(gripper.decode(fit_g, fit_big_g, h, DT * np.arange(1, n_real + 1)) > 0.0, 1.0, -1.0)
-    n_grip = int(np.sum(a[:, 6] != g_ref))
-    c0, c1 = max(diag["rollout/c0_pos_mm_p95"], diag["rollout/c0_rot_deg_p95"]), \
-        max(diag["rollout/c1_lin_p95"], diag["rollout/c1_ang_p95"])
-    # C1 inside a segment comes from float32 jacfwd (about 2e-6 m/s here; below 1e-11 in float64), hence 10 tol.
-    ok = max(e_pos, e_rot) < args.tol and n_grip == 0 and c0 < 1e3 * args.tol and c1 < 10 * args.tol
-    print(f"{'PASS' if ok else 'FAIL'} oracle demo_{d}: {n_real} steps, {res[0]['calls']} calls "
-          f"({diag['rollout/steps_per_call_mean']:.2f} steps/call), success {res[0]['success']}; "
-          f"commands vs fit pos {e_pos:.2e} m, rot {e_rot:.2e} rad, grip mismatches {n_grip}; "
-          f"C0 p95 {diag['rollout/c0_pos_mm_p95']:.2e} mm {diag['rollout/c0_rot_deg_p95']:.2e} deg; "
-          f"C1 p95 {diag['rollout/c1_lin_p95']:.2e} m/s {diag['rollout/c1_ang_p95']:.2e} rad/s; "
+    a, starts = res[0]["actions"], res[0]["call_steps"]
+    e_pos = e_rot = 0.0
+    n_grip = bad_steps = 0
+    for i, s in enumerate(starts):
+        # Commands of call i run from its start to the next call (or the end of the replay).
+        k = (starts[i + 1] if i + 1 < len(starts) else len(a)) - s
+        bad_steps += int(i + 1 < len(starts) and k != n_ref[s])
+        e_pos = max(e_pos, np.abs(a[s:s + k, :3] - p_ref[s, :k]).max())
+        rel = Rotation.from_rotvec(a[s:s + k, 3:6]).inv() * Rotation.from_matrix(r_ref[s, :k])
+        e_rot = max(e_rot, rel.magnitude().max())
+        n_grip += int(np.sum(a[s:s + k, 6] != np.where(g_ref[s, :k] > 0.0, 1.0, -1.0)))
+    # Each call starts a fresh local fit, so C0 and C1 at the replan times measure fit mismatch and are only reported.
+    ok = max(e_pos, e_rot) < args.tol and n_grip == 0 and bad_steps == 0
+    print(f"{'PASS' if ok else 'FAIL'} oracle demo_{d}: {len(a)} steps, {len(starts)} calls "
+          f"({diag['rollout/steps_per_call_mean']:.2f} steps/call, {bad_steps} calls with steps != plan), success {res[0]['success']}; "
+          f"commands vs window decode pos {e_pos:.2e} m, rot {e_rot:.2e} rad, grip mismatches {n_grip}; "
+          f"C0 p95 {diag['rollout/c0_pos_mm_p95']:.2f} mm {diag['rollout/c0_rot_deg_p95']:.3f} deg; "
+          f"C1 p95 {diag['rollout/c1_lin_p95']:.3f} m/s {diag['rollout/c1_ang_p95']:.3f} rad/s; "
           f"jerk p95 {diag['rollout/jerk_pos_p95']:.2f} m/s^3 {diag['rollout/jerk_rot_p95']:.2f} rad/s^3", flush=True)
     return ok
 
@@ -448,8 +403,9 @@ def main():
     ap.add_argument("--source", type=Path, default=ROOT / "low_dim_v15.hdf5", help="demos with the MuJoCo models")
     ap.add_argument("--demos-file", type=Path, default=ROOT / "low_dim_abs.hdf5", help="env_args source")
     ap.add_argument("--wandb", choices=["online", "offline", "disabled"], default="online")
-    ap.add_argument("--oracle", type=int, help="replay the fit tokens of this demo index and check them (no model)")
-    ap.add_argument("--config", default="configs/tool_hang_nonuniform_bezier.json", help="data paths for --oracle")
+    ap.add_argument("--oracle", type=int, help="replay the local windows of this demo index and check them (no model)")
+    ap.add_argument("--oracle-steps", type=int, help="--oracle: replay only this many steps (default: the whole demo)")
+    ap.add_argument("--config", default="configs/tool_hang_local_tau0_c15.json", help="data paths for --oracle")
     ap.add_argument("--fits-dir", help="fit directory for --oracle (overrides the config)")
     ap.add_argument("--tol", type=float, default=1e-6, help="--oracle tolerance")
     ap.add_argument("--max-exec", type=int, default=nb.MAX_STEPS,
@@ -488,12 +444,12 @@ def main():
         ap.error("--nfe other than the config's needs --wandb disabled")
     if name != "eval" and args.wandb != "disabled":
         ap.error("--max-steps other than 700, --m, --max-exec, --n-test other than 50 and --save-calls need --wandb disabled")
-    stats, _ = wl.load_stats(run_dir / "stats.json", cls=nub.NonUniformStats)
+    stats, _ = load_stats(run_dir / "stats.json", cls=nub.NonUniformStats)
     model = ChunkTransformer(nnx.Rngs(params=0, dropout=0), tok_in=11, tok_out=8, t_p=cfg["t_p"], dropout=cfg["dropout"])
     done = set()
     if out_file.exists():
         done = {json.loads(line)["step"] for line in out_file.read_text().splitlines()}
-    wb = init_wandb(cfg, run_dir, args.wandb)
+    wb = init_wandb_eval(cfg, run_dir, args.wandb)
     last = cfg["steps"]
 
     while True:
@@ -501,7 +457,7 @@ def main():
         todo = sorted(s for s in saved if s not in done and (not args.steps or s in args.steps))
         for step in todo:
             calls_path = run_dir / f"{name}_{step:07d}.npz" if args.save_calls else None
-            r = evaluate(saved[step], model, stats, args, env_args, nfe, calls_path, cfg.get("fix_tau0", False))
+            r = evaluate(saved[step], model, stats, args, env_args, nfe, calls_path)
             r["step"] = step
             r["nfe"] = nfe
             r["max_steps"] = args.max_steps

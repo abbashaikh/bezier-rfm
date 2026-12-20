@@ -17,20 +17,6 @@ class Controls(NamedTuple):
     h_rot: jnp.ndarray  # (K + 1, 3, 3)
 
 
-def phase_h(durations, ks):
-    """Return equal segment durations inside each phase.
-
-    Args:
-        durations (jnp.ndarray): Phase durations T_i in s, shape (n,).
-        ks (tuple): Number of segments K_i per phase, length n.
-
-    Returns:
-        jnp.ndarray: Segment durations h, shape (K,).
-    """
-    durations = jnp.asarray(durations)
-    return jnp.concatenate([jnp.full(k, durations[i] / k) for i, k in enumerate(ks)])
-
-
 def knot_times(h):
     """Return the knot times of segment durations.
 
