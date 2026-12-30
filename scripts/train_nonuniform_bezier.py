@@ -1,17 +1,16 @@
-"""H56: train the non-uniform Bézier RFM-T (10 control tokens with relative times tau) on Tool Hang with DP-T settings
-(docs/tool_hang/nonuniform_bezier_rfm_plan.md, docs/tool_hang/nonuniform_bezier_rfm_impl.md §2.5).
+"""H56, H64: train the relative-pose non-uniform Bézier RFM-T (tokens relative to the latest achieved grip-site pose, with a
+dataset-scaled localized prior) on Tool Hang with DP-T settings (docs/tool_hang/nonuniform_bezier_rfm_plan.md).
 
 Run from the repo root:
-    uv run python scripts/train_nonuniform_bezier.py --run checkpoints/h56                  # full run (config budget)
-    uv run python scripts/train_nonuniform_bezier.py --run checkpoints/h56 --resume         # continue after a stop
-    uv run python scripts/train_nonuniform_bezier.py --run checkpoints/h56_smoke --steps 4000 --n-evals 2 --block-steps 1000 --wandb disabled
+    uv run python scripts/train_nonuniform_bezier.py --run checkpoints/nonuniform-bezier_rel           # full run
+    uv run python scripts/train_nonuniform_bezier.py --run checkpoints/nonuniform-bezier_rel --resume  # continue
+    uv run python scripts/train_nonuniform_bezier.py --run checkpoints/smoke --demos 0 17 53 --steps 2000 --n-evals 2 --block-steps 1000 --wandb disabled
 The W&B key comes only from the WANDB_API_KEY environment variable.
 """
 
 import argparse
 import json
 import secrets
-import sys
 import time
 from pathlib import Path
 
@@ -20,8 +19,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import nnx
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bezier_rfm.datasets import nonuniform_bezier_loader as nb
 from bezier_rfm.datasets.demos import load_obs
@@ -34,7 +31,7 @@ from bezier_rfm.training import ANGLE_BINS, decay_mask, init_wandb, load_resume,
 class Probe:
     """Fixed windows, flow times and prior draws for the offline loss and the sampled timing metrics of one window set."""
 
-    def __init__(self, idx, n, n_sample, seed, valid_mask=None):
+    def __init__(self, idx, n, n_sample, seed, rot_scale, valid_mask=None):
         """Draw the fixed probe of a set.
 
         Args:
@@ -42,6 +39,7 @@ class Probe:
             n (int): Number of loss draws.
             n_sample (int): Number of sampled windows.
             seed (int): Seed of the fixed choice.
+            rot_scale (float): Rotation scale s_r in rad.
             valid_mask (np.ndarray | None): Valid tokens of all windows, shape (N, T_P) bool; None means all.
         """
         rng = np.random.default_rng(seed)
@@ -50,22 +48,23 @@ class Probe:
         self.mask = None if valid_mask is None else valid_mask[rows]
         # Stratified flow times: every tenth of [0, 1] gets n / 10 draws.
         self.t = jnp.asarray((np.arange(n) % 10 + rng.random(n)) / 10, jnp.float32)
-        self.x0 = nub.sample_prior(jax.random.PRNGKey(seed + 100), n)
+        self.x0 = nub.sample_prior(jax.random.PRNGKey(seed + 100), n, rot_scale)
         self.sample_rows = rng.choice(idx, n_sample, replace=False) if n_sample < len(idx) else np.asarray(idx)
-        self.sample_x0 = nub.sample_prior(jax.random.PRNGKey(seed + 200), len(self.sample_rows))
+        self.sample_x0 = nub.sample_prior(jax.random.PRNGKey(seed + 200), len(self.sample_rows), rot_scale)
         self.sample_mask = np.ones((len(self.sample_rows), nub.T_P), bool) if valid_mask is None else valid_mask[self.sample_rows]
 
 
 @jax.jit
-def _probe_se(model, x0, x1, t, obs):
-    xt, u = nub.geodesic(x0, x1, t)
-    return (model(nub.encode(xt), obs, t) - u) ** 2, jnp.linalg.norm(u[..., 3:6], axis=-1)
+def _probe_se(model, x0, x1, t, obs, rot_scale):
+    xt, u = nub.geodesic(x0, x1, t, rot_scale)
+    # Angles in physical rad: the rotation target is omega / s_r.
+    return (model(nub.encode(xt), obs, t) - u) ** 2, rot_scale * jnp.linalg.norm(u[..., 3:6], axis=-1)
 
 
 _probe_sample = jax.jit(nub.sample, static_argnums=3)
 
 
-def offline_loss(model, data, probe, weights):
+def offline_loss(model, data, probe, weights, rot_scale):
     """Compute the term MSEs, their weighted total and the rotation MSE per angle bin on a probe.
 
     Args:
@@ -73,12 +72,13 @@ def offline_loss(model, data, probe, weights):
         data (tuple): Device targets (NonUniformState) and observations (N, 2, 53) of all windows.
         probe (Probe): Fixed windows, flow times and prior draws.
         weights (np.ndarray): Term weights in TERMS order, shape (4,).
+        rot_scale (float): Rotation scale s_r in rad.
 
     Returns:
         dict: Scalar losses.
     """
     x1, obs = data
-    se, theta = (np.asarray(a) for a in _probe_se(model, probe.x0, take(x1, probe.rows), probe.t, obs[probe.rows]))
+    se, theta = (np.asarray(a) for a in _probe_se(model, probe.x0, take(x1, probe.rows), probe.t, obs[probe.rows], rot_scale))
     if probe.mask is None:
         # tau of token 1 is always 0, so it is left out of the tau MSE.
         tau_tokens = np.arange(nub.T_P) != 1
@@ -94,7 +94,9 @@ def offline_loss(model, data, probe, weights):
     rot = se[..., 3:6].mean(-1)
     for name, lo, hi in ANGLE_BINS:
         m = (theta >= lo) & (theta < hi) & valid
-        out[f"rot_bin/{name}"] = float(rot[m].mean())
+        # The localized prior leaves the high-angle bins empty; skip them rather than log NaN.
+        if m.any():
+            out[f"rot_bin/{name}"] = float(rot[m].mean())
     return out
 
 
@@ -113,7 +115,7 @@ def sampled_timing(model, obs, tau_true, probe, stats, nfe):
         dict: Scalar timing metrics.
     """
     rows = probe.sample_rows
-    x = _probe_sample(model, probe.sample_x0, obs[jnp.asarray(rows)], nfe)
+    x = _probe_sample(model, probe.sample_x0, obs[jnp.asarray(rows)], nfe, stats.rot_scale)
     tau = nb.unnormalize_tau(np.asarray(x.tau), stats)
     true = tau_true[rows]
     _, _, n, raw = nb.plan_steps(tau)
@@ -134,8 +136,8 @@ def sampled_timing(model, obs, tau_true, probe, stats, nfe):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="configs/tool_hang_nonuniform_bezier.json")
-    ap.add_argument("--run", required=True, help="run directory, e.g. checkpoints/h56")
+    ap.add_argument("--config", default="configs/tool_hang_local_tau0_c15_lowtau.json")
+    ap.add_argument("--run", required=True, help="run directory, e.g. checkpoints/nonuniform-bezier_rel")
     ap.add_argument("--steps", type=int, help="gradient steps (overrides the config)")
     ap.add_argument("--n-evals", type=int, help="evaluation points (overrides the config)")
     ap.add_argument("--block-steps", type=int, help="steps per jitted block (overrides the config)")
@@ -184,18 +186,20 @@ def main():
         save_stats(run_dir / "stats.json", nb.fit_stats(obs, w), val)
         stats, _ = load_stats(run_dir / "stats.json", cls=nub.NonUniformStats)
     ch = nb.normalize(w, stats)
+    s_r = stats.rot_scale
     is_val = np.isin(ch["demo"], val)
     tr_idx, va_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val)
     data = jax.device_put((nub.NonUniformState(ch["pos"], ch["rot"], ch["grip"], ch["tau"]), ch["obs"]))
     # A demo subset without validation demos (local smoke test) has no val probe.
-    probes = {name: Probe(idx, cfg["probe_draws"], cfg["probe_sample_draws"], seed, valid_mask)
+    probes = {name: Probe(idx, cfg["probe_draws"], cfg["probe_sample_draws"], seed, s_r, valid_mask)
               for name, idx, seed in (("val", va_idx, 1), ("trainset", tr_idx, 2)) if len(idx)}
     if not args.resume:
         cfg.update({"val_demos": val.tolist(), "n_train_chunks": len(tr_idx), "n_val_chunks": len(va_idx),
                     "wandb_id": secrets.token_hex(4), "use_valid_mask": use_valid_mask})
         (run_dir / "config.json").write_text(json.dumps(cfg, indent=1))
     print(f"validation demos {val.tolist()}; {len(tr_idx)} training and {len(va_idx)} validation windows; "
-          f"loss weights {cfg['loss_weights']}, valid mask {use_valid_mask}", flush=True)
+          f"loss weights {cfg['loss_weights']}, valid mask {use_valid_mask}; pos_scale {1e3 * np.asarray(stats.pos_scale)} mm, "
+          f"rot_scale {np.degrees(float(s_r)):.3f} deg", flush=True)
 
     # ---- model, optimizer, loss
     def build(rngs):
@@ -212,9 +216,9 @@ def main():
         ki, k0, kt = jax.random.split(key, 3)
         # Batch indices are drawn inside the scan from the training windows on the device.
         idx = tr_dev[jax.random.randint(ki, (cfg["batch"],), 0, tr_dev.shape[0])]
-        x0 = nub.sample_prior(k0, cfg["batch"])
+        x0 = nub.sample_prior(k0, cfg["batch"], s_r)
         vm = None if mask_all is None else mask_all[idx]
-        terms, theta = nub.loss(m, x0, take(x1_all, idx), jax.random.uniform(kt, (cfg["batch"],)), obs_all[idx], vm)
+        terms, theta = nub.loss(m, x0, take(x1_all, idx), jax.random.uniform(kt, (cfg["batch"],)), obs_all[idx], s_r, vm)
         terms = terms.mean(0)
         near_pi = theta > np.pi - 1e-2
         if vm is None:
@@ -237,6 +241,20 @@ def main():
         wb.define_metric("trainset_timing/*", step_metric="trainer/step")
     key = jax.random.PRNGKey(cfg["seed"] + 2)
     log = open(run_dir / "train_log.txt", "a")
+    if start == 0:
+        # Term losses of the initial weights, so the channel balance under the scaled targets is visible.
+        nnx.update(ema_model, carry[1])
+        rec = {"trainer/step": 0}
+        for name, probe in probes.items():
+            rec.update({f"{name}/{k}": v for k, v in offline_loss(ema_model, data, probe, weights, s_r).items()})
+        line = "init " + " | ".join(f"{name} " + " ".join(f"{n} {rec[f'{name}/loss/{n}']:.4f}" for n in nub.TERMS)
+                                    for name in probes)
+        with open(run_dir / "metrics.jsonl", "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        if wb is not None:
+            wb.log(rec)
+        print(line, flush=True)
+        log.write(line + "\n")
     t_last = time.time()
     n_terms = len(nub.TERMS)
 
@@ -264,7 +282,7 @@ def main():
             nnx.update(ema_model, ema)
             t0 = time.time()
             for name, probe in probes.items():
-                rec.update({f"{name}/{k}": v for k, v in offline_loss(ema_model, data, probe, weights).items()})
+                rec.update({f"{name}/{k}": v for k, v in offline_loss(ema_model, data, probe, weights, s_r).items()})
                 rec.update({f"{name}_{k}": v for k, v in
                             sampled_timing(ema_model, obs_all, w["tau"], probe, stats, cfg["nfe"]).items()})
             save_checkpoint(run_dir, jax.device_get(ema), name=f"ema_{step:07d}.pkl")

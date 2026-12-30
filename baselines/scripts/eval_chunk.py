@@ -1,11 +1,12 @@
-"""H50: evaluate dense-chunk RFM-T EMA checkpoints with closed-loop Tool Hang rollouts (docs/tool_hang/chunk_rfm_plan.md §7.2).
+"""Evaluate relative-pose dense-chunk RFM-T EMA checkpoints with closed-loop Tool Hang rollouts, with cross-chunk c0 and
+jerk diagnostics (docs/tool_hang/chunk_rfm_plan.md §7.2).
 
 Run from the repo root, next to baselines/scripts/train_chunk.py (same --run):
-    uv run python baselines/scripts/eval_chunk.py --run checkpoints/h50 --watch            # each new checkpoint until the last
-    uv run python baselines/scripts/eval_chunk.py --run checkpoints/h50 --steps 1900000    # one checkpoint
-    uv run python baselines/scripts/eval_chunk.py --run checkpoints/h50 --nfe 20 --wandb disabled   # NFE sweep, to eval_nfe20.jsonl
-    uv run python baselines/scripts/eval_chunk.py --run checkpoints/h50 --max-steps 1000 --wandb disabled   # to eval_steps1000.jsonl
-    uv run python baselines/scripts/eval_chunk.py --run checkpoints/h50 --summary          # Best and Last-10 of the saved results
+    uv run python baselines/scripts/eval_chunk.py --run checkpoints/chunk-rfm_rel --watch            # each new checkpoint until the last
+    uv run python baselines/scripts/eval_chunk.py --run checkpoints/chunk-rfm_rel --steps 1900000    # one checkpoint
+    uv run python baselines/scripts/eval_chunk.py --run checkpoints/chunk-rfm_rel --nfe 20 --wandb disabled   # NFE sweep, to eval_nfe20.jsonl
+    uv run python baselines/scripts/eval_chunk.py --run checkpoints/chunk-rfm_rel --max-steps 1000 --wandb disabled   # to eval_steps1000.jsonl
+    uv run python baselines/scripts/eval_chunk.py --run checkpoints/chunk-rfm_rel --summary          # Best and Last-10 of the saved results
 The W&B key comes only from the WANDB_API_KEY environment variable.
 """
 
@@ -22,9 +23,10 @@ import numpy as np
 from flax import nnx
 
 from bezier_rfm.datasets.split import load_stats
-from bezier_rfm.eval.metrics import init_wandb_eval, summary, tracking_gap
-from bezier_rfm.eval.rollout import rollout
 from baselines.chunk_rfm import flow as chunk
+from bezier_rfm.eval.metrics import chunk_diagnostics, init_wandb_eval, summary
+from bezier_rfm.eval.rollout import rollout
+from bezier_rfm.flow_matching.chunk import ref_pose_from_obs, to_world_poses, world_poses_to_actions
 from bezier_rfm.models.chunk_transformer import ChunkTransformer
 from bezier_rfm.training import load_params
 
@@ -73,7 +75,7 @@ class ChunkExecutor:
         return idx, np.asarray(window["actions"][1:1 + T_A], float)
 
 
-def make_policy(model, stats, nfe, key):
+def make_policy(model, stats, nfe, key, log):
     """Build the rollout policy: one sampled chunk per request, plus a log of inference times.
 
     Args:
@@ -81,23 +83,36 @@ def make_policy(model, stats, nfe, key):
         stats (chunk.ChunkStats): Scales from stats.json.
         nfe (int): Sampler steps.
         key (jax.Array): PRNG key of the prior draws.
+        log (dict): Filled with the absolute actions (T_P, 7) of each chunk keyed by (demo, call).
 
     Returns:
         tuple: policy(requests) -> list of {"actions": (T_P, 7)}, and the list of call times in s.
     """
+    rot_scale = float(stats.rot_scale)
+
     @jax.jit
     def run(model, obs, key):
-        return chunk.sample(model, chunk.sample_prior(key, obs.shape[0]), obs / stats.obs_scale, nfe)
+        x0 = chunk.sample_prior(key, obs.shape[0], rot_scale)
+        return chunk.sample(model, x0, obs / stats.obs_scale, nfe, rot_scale)
 
     times, calls = [], [0]
 
     def policy(requests):
-        obs = jnp.asarray(np.stack([r["obs"] for r in requests]), jnp.float32)
+        raw = np.stack([r["obs"] for r in requests])
+        obs = jnp.asarray(raw, jnp.float32)
         t0 = time.perf_counter()
         x = jax.device_get(run(model, obs, jax.random.fold_in(key, calls[0])))
         times.append(time.perf_counter() - t0)
         calls[0] += 1
-        return [{"actions": a} for a in chunk.to_actions(x, stats)]
+        # Tokens are relative to the grip-site pose of the latest unnormalized frame.
+        ref_pos, ref_rot = ref_pose_from_obs(raw[:, -1])
+        pos, rot = to_world_poses(np.asarray(x.pos, np.float64) * np.asarray(stats.pos_scale, np.float64),
+                                     np.asarray(x.rot, np.float64), ref_pos, ref_rot)
+        actions = world_poses_to_actions(pos, rot, x.grip)
+        for r, a in zip(requests, actions):
+            # Padded requests repeat the last one; keep the first, executed, sample.
+            log.setdefault((r["demo"], r["call"]), a)
+        return [{"actions": a} for a in actions]
 
     return policy, times
 
@@ -118,13 +133,14 @@ def evaluate(path, model, stats, args, env_args, nfe):
     """
     load_params(model, path)
     model.eval()
-    policy, times = make_policy(model, stats, nfe, jax.random.PRNGKey(args.seed))
+    log = {}
+    policy, times = make_policy(model, stats, nfe, jax.random.PRNGKey(args.seed), log)
     jobs = [{"demo": args.test_seed + i, "kind": "test"} for i in range(args.n_test)]
     jobs += [{"demo": f"demo_{i}", "kind": "train"} for i in range(args.n_train)]
     t0 = time.time()
     results = rollout(env_args, str(args.source), jobs, policy, n_envs=args.n_envs, batch_size=args.n_envs,
                       max_steps=args.max_steps, stop_on_success=True, executor_cls=ChunkExecutor)
-    gaps = [tracking_gap(r) for r in results]
+    diag, eps = chunk_diagnostics(jobs, results, log)
     test = [r["success"] for j, r in zip(jobs, results) if j["kind"] == "test"]
     train = [r["success"] for j, r in zip(jobs, results) if j["kind"] == "train"]
     # The first call of a process includes compilation.
@@ -134,16 +150,12 @@ def evaluate(path, model, stats, args, env_args, nfe):
         "rollout/success_train": float(np.mean(train)) if train else float("nan"),
         "rollout/inference_ms_median": float(np.median(call_ms)),
         "rollout/inference_ms_max": float(call_ms.max()),
-        "rollout/gap_pos_mm_mean": float(np.mean([g[0].mean() for g in gaps])),
-        "rollout/gap_pos_mm_max": float(max(g[0].max() for g in gaps)),
-        "rollout/gap_rot_deg_mean": float(np.mean([g[1].mean() for g in gaps])),
-        "rollout/gap_rot_deg_max": float(max(g[1].max() for g in gaps)),
+        **diag,
         "rollout/steps_mean": float(np.mean([r["steps"] for r in results])),
         "rollout/calls_mean": float(np.mean([r["calls"] for r in results])),
         "rollout/wall_s": time.time() - t0,
         "episodes": [{"start": j["demo"], "kind": j["kind"], "success": r["success"], "first": r["first_success_step"],
-                      "steps": r["steps"], "gap_pos_mm_max": float(g[0].max()), "gap_rot_deg_max": float(g[1].max())}
-                     for j, r, g in zip(jobs, results, gaps)],
+                      "steps": r["steps"], **e} for j, r, e in zip(jobs, results, eps)],
     }
 
 
@@ -201,7 +213,10 @@ def main():
             done.add(step)
             print(f"step {step} nfe {nfe}: success test {r['rollout/success_test']:.2f} train {r['rollout/success_train']:.2f} "
                   f"inference {r['rollout/inference_ms_median']:.1f} ms gap {r['rollout/gap_pos_mm_mean']:.2f} mm "
-                  f"{r['rollout/gap_rot_deg_mean']:.2f} deg ({r['rollout/wall_s']:.0f} s)", flush=True)
+                  f"{r['rollout/gap_rot_deg_mean']:.2f} deg | C0 p95 {r['rollout/c0_pos_mm_p95']:.2f} mm "
+                  f"{r['rollout/c0_rot_deg_p95']:.2f} deg C0start p95 {r['rollout/c0start_pos_mm_p95']:.2f} mm "
+                  f"{r['rollout/c0start_rot_deg_p95']:.2f} deg | jerk p95 {r['rollout/jerk_pos_p95']:.1f} m/s^3 "
+                  f"{r['rollout/jerk_rot_p95']:.1f} rad/s^3 ({r['rollout/wall_s']:.0f} s)", flush=True)
             if wb is not None:
                 wb.log({"rollout/train_step": step, **{k: v for k, v in r.items() if k.startswith("rollout/")}})
         if not args.watch or last in done:

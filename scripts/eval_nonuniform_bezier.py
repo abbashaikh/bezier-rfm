@@ -1,17 +1,18 @@
-"""H56: evaluate non-uniform Bézier RFM-T EMA checkpoints with closed-loop Tool Hang rollouts, with cross-chunk
-continuity, jerk and timing diagnostics (docs/tool_hang/nonuniform_bezier_rfm_impl.md §2.6).
+"""H56, H64: evaluate relative-pose non-uniform Bézier RFM-T EMA checkpoints with closed-loop Tool Hang rollouts, with cross-chunk
+continuity, jerk and timing diagnostics (docs/tool_hang/nonuniform_bezier_rfm_impl.md §2.6). Sampled relative tokens are
+mapped to the world frame with the achieved grip-site pose of the latest observation.
 
 Run from the repo root, next to scripts/train_nonuniform_bezier.py (same --run):
-    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/h56 --watch            # each new checkpoint until the last
-    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/h56 --steps 1900000    # one checkpoint
-    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/h56 --max-steps 1000 --wandb disabled   # to eval_steps1000.jsonl
-    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/h56 --summary          # Best and Last-10 of the saved results
-    uv run python scripts/eval_nonuniform_bezier.py --oracle 0                               # replay the demo_0 local windows (no model)
+    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier_rel --watch            # each new checkpoint until the last
+    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier_rel --steps 1900000    # one checkpoint
+    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier_rel --max-steps 1000 --wandb disabled   # to eval_steps1000.jsonl
+    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier_rel --summary          # Best and Last-10 of the saved results
+    uv run python scripts/eval_nonuniform_bezier.py --oracle 0                               # replay the demo_0 relative windows (no model)
 Runaway diagnosis on one checkpoint (per-step and per-call record in <results stem>_<step>.npz), uncapped and capped:
-    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier --steps 1748000 --max-steps 1000 --n-test 200 --save-calls --wandb disabled
-    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier --steps 1748000 --max-steps 1000 --n-test 200 --save-calls --max-exec 8 --wandb disabled
+    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier_rel --steps 1748000 --max-steps 1000 --n-test 200 --save-calls --wandb disabled
+    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier_rel --steps 1748000 --max-steps 1000 --n-test 200 --save-calls --max-exec 8 --wandb disabled
 Two executed segments per call instead of the trained m = 3 (to eval_steps1000_m2_n200.jsonl):
-    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier --steps 1900000 --max-steps 1000 --n-test 200 --m 2 --wandb disabled
+    uv run python scripts/eval_nonuniform_bezier.py --run checkpoints/nonuniform-bezier_rel --steps 1900000 --max-steps 1000 --n-test 200 --m 2 --wandb disabled
 The W&B key comes only from the WANDB_API_KEY environment variable.
 """
 
@@ -51,15 +52,30 @@ DT = nb.DT
 decode_jit = jax.jit(nb.decode_steps, static_argnames="m")
 
 
-def window_actions(pos, rot, grip, tau, stats, cap=nb.MAX_STEPS, m=nb.M):
-    """Plan and decode the executed commands of each window.
+def tokens_to_world(pos, rot, ref_pos, ref_rot, stats):
+    """Map normalized relative tokens to world-frame poses.
 
     Args:
-        pos (np.ndarray): Normalized token positions, shape (n, T_P, 3).
-        rot (np.ndarray): Token rotations, shape (n, T_P, 3, 3).
+        pos (np.ndarray): Normalized relative positions, shape (n, T_P, 3).
+        rot (np.ndarray): Relative rotations, shape (n, T_P, 3, 3).
+        ref_pos (np.ndarray): Reference positions, shape (n, 3).
+        ref_rot (np.ndarray): Reference rotations, shape (n, 3, 3).
+        stats (NonUniformStats): Scales.
+
+    Returns:
+        tuple: World positions (n, T_P, 3) in m and rotations (n, T_P, 3, 3), float64.
+    """
+    return chunk.to_world_poses(nb.unnormalize_pos(pos, stats), np.asarray(rot, np.float64), ref_pos, ref_rot)
+
+
+def window_actions(pos, rot, grip, tau, cap=nb.MAX_STEPS, m=nb.M):
+    """Plan and decode the executed commands of each world-frame window.
+
+    Args:
+        pos (np.ndarray): World token positions in m, shape (n, T_P, 3).
+        rot (np.ndarray): World token rotations, shape (n, T_P, 3, 3).
         grip (np.ndarray): Gripper tokens, shape (n, T_P).
         tau (np.ndarray): tau in s, shape (n, T_P).
-        stats (NonUniformStats): Scales.
         cap (int): Most executed steps per window.
         m (int): Executed segments per window.
 
@@ -69,16 +85,16 @@ def window_actions(pos, rot, grip, tau, stats, cap=nb.MAX_STEPS, m=nb.M):
     tau0, h, n, raw = nb.plan_steps(tau, m)
     p, r = jax.device_get(decode_jit(jnp.asarray(pos, jnp.float32), jnp.asarray(rot, jnp.float32), h, tau0, m=m))
     g = nb.decode_grip(grip, h, tau0, m)
-    act = chunk.to_actions(chunk.ChunkState(p, r, np.where(g > 0.0, 1.0, -1.0)), stats)
+    act = chunk.world_poses_to_actions(p, r, np.where(g > 0.0, 1.0, -1.0))
     return [a[:k] for a, k in zip(act, np.minimum(n, cap))], tau0, h, raw, n
 
 
-def log_entry(pos, rot, grip, h, tau0, raw, tau, n_plan, cap, stats):
+def log_entry(pos, rot, grip, h, tau0, raw, tau, n_plan, cap):
     """Build the log record of one executed chunk.
 
     Args:
-        pos (np.ndarray): Normalized token positions, shape (T_P, 3).
-        rot (np.ndarray): Token rotations, shape (T_P, 3, 3).
+        pos (np.ndarray): World token positions in m, shape (T_P, 3).
+        rot (np.ndarray): World token rotations, shape (T_P, 3, 3).
         grip (np.ndarray): Gripper tokens, shape (T_P,).
         h (np.ndarray): Durations after the floor, shape (K,).
         tau0 (float): Spline start time, s.
@@ -86,17 +102,16 @@ def log_entry(pos, rot, grip, h, tau0, raw, tau, n_plan, cap, stats):
         tau (np.ndarray): tau in s, shape (T_P,).
         n_plan (int): Planned steps.
         cap (int): Most executed steps per window.
-        stats (NonUniformStats): Scales.
 
     Returns:
         tuple: (pos (T_P, 3) in m, rot, grip, h, tau0, raw, tau, planned steps, executed steps).
     """
-    return (nb.unnormalize_pos(pos, stats), np.asarray(rot, np.float64), np.asarray(grip, np.float64), h, tau0, raw,
+    return (np.asarray(pos, np.float64), np.asarray(rot, np.float64), np.asarray(grip, np.float64), h, tau0, raw,
             np.asarray(tau, np.float64), int(n_plan), int(min(n_plan, cap)))
 
 
 def make_policy(model, stats, nfe, key, log, cap=nb.MAX_STEPS, m=nb.M):
-    """Build the rollout policy: one sampled chunk per request, plus a log of inference times.
+    """Build the rollout policy: one sampled relative chunk per request, mapped to world frame, plus inference times.
 
     Args:
         model (nnx.Module): EMA model in eval mode.
@@ -110,24 +125,26 @@ def make_policy(model, stats, nfe, key, log, cap=nb.MAX_STEPS, m=nb.M):
     Returns:
         tuple: policy(requests) -> list of {"actions": (n_i, 7)}, and the list of call times in s.
     """
+    s_r = stats.rot_scale
+
     @jax.jit
     def run(model, obs, key):
-        return nub.sample(model, nub.sample_prior(key, obs.shape[0]), obs / stats.obs_scale, nfe)
+        return nub.sample(model, nub.sample_prior(key, obs.shape[0], s_r), obs / stats.obs_scale, nfe, s_r)
 
     times, calls = [], [0]
 
     def policy(requests):
-        obs = jnp.asarray(np.stack([r["obs"] for r in requests]), jnp.float32)
+        raw_obs = np.stack([r["obs"] for r in requests])
         t0 = time.perf_counter()
-        x = jax.device_get(run(model, obs, jax.random.fold_in(key, calls[0])))
+        x = jax.device_get(run(model, jnp.asarray(raw_obs, jnp.float32), jax.random.fold_in(key, calls[0])))
+        pos, rot = tokens_to_world(x.pos, x.rot, *chunk.ref_pose_from_obs(raw_obs[:, -1]), stats)
         tau = nb.unnormalize_tau(x.tau, stats)
-        actions, tau0, h, raw, n = window_actions(x.pos, x.rot, x.grip, tau, stats, cap, m)
+        actions, tau0, h, raw, n = window_actions(pos, rot, x.grip, tau, cap, m)
         times.append(time.perf_counter() - t0)
         calls[0] += 1
         for i, r in enumerate(requests):
             # Padded requests repeat the last one; keep the first, executed, sample.
-            log.setdefault((r["demo"], r["call"]),
-                           log_entry(x.pos[i], x.rot[i], x.grip[i], h[i], tau0[i], raw[i], tau[i], n[i], cap, stats))
+            log.setdefault((r["demo"], r["call"]), log_entry(pos[i], rot[i], x.grip[i], h[i], tau0[i], raw[i], tau[i], n[i], cap))
         return [{"actions": a} for a in actions]
 
     return policy, times
@@ -327,8 +344,47 @@ def evaluate(path, model, stats, args, env_args, nfe, calls_path=None):
     }
 
 
+def replay(args, env_args, w, wn, stats, n_steps, live):
+    """Replay the relative windows of one demo, mapped to world frame with the dataset or the live reference pose.
+
+    Args:
+        args (Namespace): Command-line arguments.
+        env_args (str): Environment metadata (absolute OSC controller).
+        w (dict): Windows from load_windows (with ref_pos, ref_rot).
+        wn (dict): Normalized windows.
+        stats (NonUniformStats): Scales.
+        n_steps (int): Replayed steps.
+        live (bool): Map with the reference pose of the live observation instead of the dataset one.
+
+    Returns:
+        tuple: Rollout result (dict), log of executed chunks (dict), per call the live-vs-dataset reference gap (pos m, rot rad).
+    """
+    n_win = len(w["t"])
+    tau = nb.unnormalize_tau(wn["tau"], stats)
+    log, drift = {}, []
+
+    def policy(requests):
+        # A call at step k uses the window anchored at row k; tau0 = 0 windows start at the current command.
+        t = np.minimum([r["step"] for r in requests], n_win - 1)
+        live_p, live_r = chunk.ref_pose_from_obs(np.stack([r["obs"][-1] for r in requests]))
+        ref_p, ref_r = (live_p, live_r) if live else (w["ref_pos"][t], w["ref_rot"][t])
+        pos, rot = tokens_to_world(wn["pos"][t], wn["rot"][t], ref_p, ref_r, stats)
+        actions, tau0, hh, raw, n = window_actions(pos, rot, wn["grip"][t], tau[t])
+        for i, r in enumerate(requests):
+            if (r["demo"], r["call"]) not in log:
+                drift.append((np.linalg.norm(live_p[i] - w["ref_pos"][t[i]]),
+                              Rotation.from_matrix(live_r[i].T @ w["ref_rot"][t[i]]).magnitude()))
+                log[(r["demo"], r["call"])] = log_entry(pos[i], rot[i], wn["grip"][t[i]], hh[i], tau0[i], raw[i], tau[t[i]],
+                                                        n[i], nb.MAX_STEPS)
+        return [{"actions": a} for a in actions]
+
+    res = rollout(env_args, str(args.source), [{"demo": f"demo_{args.oracle}", "kind": "train"}], policy, n_envs=1,
+                  batch_size=1, max_steps=n_steps, executor_cls=NonUniformBezierExecutor)
+    return res[0], log, np.array(drift)
+
+
 def oracle(args, cfg, env_args):
-    """Replay the local tau0 = 0 windows of one demo through the evaluator's planning, decode and executor, and check them.
+    """Replay the relative windows of one demo through the evaluator's mapping, planning, decode and executor, and check them.
 
     Args:
         args (Namespace): Command-line arguments.
@@ -336,7 +392,7 @@ def oracle(args, cfg, env_args):
         env_args (str): Environment metadata (absolute OSC controller).
 
     Returns:
-        bool: True if all checks pass.
+        bool: True if all checks of the dataset-reference replay pass.
     """
     d = args.oracle
     fits_dir = Path(args.fits_dir or cfg["fits_dir"])
@@ -344,27 +400,18 @@ def oracle(args, cfg, env_args):
     w = nb.load_windows(fits_dir, obs, [d])
     stats = nb.fit_stats(obs, w)
     wn = nb.normalize(w, stats)
-    tau = nb.unnormalize_tau(wn["tau"], stats)
-    # Reference: the fit-side decode of the window at each anchor (float64 tokens, no normalization).
-    p_ref, r_ref, g_ref, n_ref = decode_windows(w["pos"], w["rot"], w["grip"], w["tau"], nb.M)
-    n_win = len(w["t"])
-    log = {}
-
-    def policy(requests):
-        # A call at step k uses the window anchored at row k; tau0 = 0 windows start at the current command.
-        t = np.minimum([r["step"] for r in requests], n_win - 1)
-        actions, tau0, hh, raw, n = window_actions(wn["pos"][t], wn["rot"][t], wn["grip"][t], tau[t], stats)
-        for i, r in enumerate(requests):
-            log.setdefault((r["demo"], r["call"]), log_entry(wn["pos"][t[i]], wn["rot"][t[i]], wn["grip"][t[i]], hh[i],
-                                                             tau0[i], raw[i], tau[t[i]], n[i], nb.MAX_STEPS, stats))
-        return [{"actions": a} for a in actions]
-
-    n_steps = min(n_win, args.oracle_steps or n_win)
+    # Reference: the fit-side decode of the world-frame window at each anchor (float64 tokens, no normalization).
+    with h5py.File(fits_dir / f"demo_{d}.hdf5", "r") as f:
+        p_ref, r_ref, g_ref, n_ref = decode_windows(*(f[k][()].astype(np.float64) for k in ("pos", "rot", "grip", "tau")), nb.M)
+    # Tail-free fits end with partial windows, whose masked suffix this decode does not define; replay only the full windows.
+    n_full = int(w["valid_mask"].all(1).sum())
+    n_steps = min(n_full, args.oracle_steps or n_full)
     jobs = [{"demo": f"demo_{d}", "kind": "train"}]
-    res = rollout(env_args, str(args.source), jobs, policy, n_envs=1, batch_size=1, max_steps=n_steps,
-                  executor_cls=NonUniformBezierExecutor)
-    diag, _, _, _ = diagnostics(jobs, res, log)
-    a, starts = res[0]["actions"], res[0]["call_steps"]
+
+    # 1. Dataset reference: the commands must equal the world-frame fit decode.
+    res, log, drift = replay(args, env_args, w, wn, stats, n_steps, live=False)
+    diag, _, _, _ = diagnostics(jobs, [res], log)
+    a, starts = res["actions"], res["call_steps"]
     e_pos = e_rot = 0.0
     n_grip = bad_steps = 0
     for i, s in enumerate(starts):
@@ -375,14 +422,25 @@ def oracle(args, cfg, env_args):
         rel = Rotation.from_rotvec(a[s:s + k, 3:6]).inv() * Rotation.from_matrix(r_ref[s, :k])
         e_rot = max(e_rot, rel.magnitude().max())
         n_grip += int(np.sum(a[s:s + k, 6] != np.where(g_ref[s, :k] > 0.0, 1.0, -1.0)))
-    # Each call starts a fresh local fit, so C0 and C1 at the replan times measure fit mismatch and are only reported.
     ok = max(e_pos, e_rot) < args.tol and n_grip == 0 and bad_steps == 0
-    print(f"{'PASS' if ok else 'FAIL'} oracle demo_{d}: {len(a)} steps, {len(starts)} calls "
-          f"({diag['rollout/steps_per_call_mean']:.2f} steps/call, {bad_steps} calls with steps != plan), success {res[0]['success']}; "
+    print(f"{'PASS' if ok else 'FAIL'} oracle demo_{d} (dataset ref): {len(a)} steps, {len(starts)} calls "
+          f"({diag['rollout/steps_per_call_mean']:.2f} steps/call, {bad_steps} calls with steps != plan), success {res['success']}; "
           f"commands vs window decode pos {e_pos:.2e} m, rot {e_rot:.2e} rad, grip mismatches {n_grip}; "
           f"C0 p95 {diag['rollout/c0_pos_mm_p95']:.2f} mm {diag['rollout/c0_rot_deg_p95']:.3f} deg; "
-          f"C1 p95 {diag['rollout/c1_lin_p95']:.3f} m/s {diag['rollout/c1_ang_p95']:.3f} rad/s; "
           f"jerk p95 {diag['rollout/jerk_pos_p95']:.2f} m/s^3 {diag['rollout/jerk_rot_p95']:.2f} rad/s^3", flush=True)
+    print(f"  live vs dataset reference per call: pos p50 {1e3 * np.median(drift[:, 0]):.2f} p95 "
+          f"{1e3 * np.percentile(drift[:, 0], 95):.2f} max {1e3 * drift[:, 0].max():.2f} mm, rot p50 "
+          f"{np.degrees(np.median(drift[:, 1])):.3f} p95 {np.degrees(np.percentile(drift[:, 1], 95)):.3f} max "
+          f"{np.degrees(drift[:, 1].max()):.3f} deg", flush=True)
+
+    # 2. Live reference (deployment mapping): success only.
+    res, log, drift = replay(args, env_args, w, wn, stats, n_steps, live=True)
+    diag, _, _, _ = diagnostics(jobs, [res], log)
+    print(f"INFO oracle demo_{d} (live ref): {len(res['actions'])} steps, {res['calls']} calls, success {res['success']} "
+          f"(first at {res['first_success_step']}); live vs dataset reference pos p95 {1e3 * np.percentile(drift[:, 0], 95):.2f} "
+          f"max {1e3 * drift[:, 0].max():.2f} mm, rot p95 {np.degrees(np.percentile(drift[:, 1], 95)):.3f} max "
+          f"{np.degrees(drift[:, 1].max()):.3f} deg; C0 p95 {diag['rollout/c0_pos_mm_p95']:.2f} mm "
+          f"{diag['rollout/c0_rot_deg_p95']:.3f} deg", flush=True)
     return ok
 
 
@@ -403,9 +461,9 @@ def main():
     ap.add_argument("--source", type=Path, default=ROOT / "low_dim_v15.hdf5", help="demos with the MuJoCo models")
     ap.add_argument("--demos-file", type=Path, default=ROOT / "low_dim_abs.hdf5", help="env_args source")
     ap.add_argument("--wandb", choices=["online", "offline", "disabled"], default="online")
-    ap.add_argument("--oracle", type=int, help="replay the local windows of this demo index and check them (no model)")
+    ap.add_argument("--oracle", type=int, help="replay the relative windows of this demo index and check them (no model)")
     ap.add_argument("--oracle-steps", type=int, help="--oracle: replay only this many steps (default: the whole demo)")
-    ap.add_argument("--config", default="configs/tool_hang_local_tau0_c15.json", help="data paths for --oracle")
+    ap.add_argument("--config", default="configs/tool_hang_local_tau0_c15_lowtau.json", help="data paths for --oracle")
     ap.add_argument("--fits-dir", help="fit directory for --oracle (overrides the config)")
     ap.add_argument("--tol", type=float, default=1e-6, help="--oracle tolerance")
     ap.add_argument("--max-exec", type=int, default=nb.MAX_STEPS,

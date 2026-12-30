@@ -1,9 +1,10 @@
-"""H51: train the Euclidean DDPM DP-T on Tool Hang chunks with DP-T settings (docs/tool_hang/ddpm_implementation_plan.md §5).
+"""Train the relative-pose Euclidean DDPM DP-T (chunk tokens relative to the latest achieved grip-site pose along table
+axes) on Tool Hang chunks with DP-T settings (docs/tool_hang/ddpm_plan.md).
 
 Run from the repo root:
-    uv run python baselines/scripts/train_ddpm.py --run checkpoints/h51                      # full run (config budget)
-    uv run python baselines/scripts/train_ddpm.py --run checkpoints/h51 --resume             # continue after a stop
-    uv run python baselines/scripts/train_ddpm.py --run checkpoints/h51_smoke --steps 4000 --n-evals 2 --wandb disabled
+    uv run python baselines/scripts/train_ddpm.py --run checkpoints/dp-t_rel                  # full run (config budget)
+    uv run python baselines/scripts/train_ddpm.py --run checkpoints/dp-t_rel --resume         # continue after a stop
+    uv run python baselines/scripts/train_ddpm.py --run checkpoints/dp-t_rel_smoke --steps 2000 --n-evals 2 --block-steps 1000 --wandb disabled
 The W&B key comes only from the WANDB_API_KEY environment variable.
 """
 
@@ -17,12 +18,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import nnx
+from scipy.spatial.transform import Rotation
 
 from baselines.common import demos as cl
 from bezier_rfm.datasets.split import load_stats, save_stats, val_demos
 from baselines.dp_t import ddpm
-from baselines.chunk_rfm.flow import ChunkStats
 from baselines.dp_t.time_emb import DPChunkTransformer
+from bezier_rfm.flow_matching.chunk import to_world_poses
 from bezier_rfm.training import decay_mask, init_wandb, load_resume, make_block, save_checkpoint, save_resume
 
 
@@ -67,10 +69,36 @@ def _probe_terms(model, sched, x0, eps, k, obs):
     return ddpm.loss(model, sched, x0, eps, k, obs)
 
 
+def check_targets(demos, w, x0, stats, tol=1e-6):
+    """Check that all targets lie in [-1, 1] and that they map back to the demo actions in the world frame.
+
+    Args:
+        demos (list): Demo dicts from cl.load_demos.
+        w (dict): Relative chunks from cl.load_chunks.
+        x0 (np.ndarray): Targets, shape (N, T_P, 10).
+        stats (ddpm.DPStats): Scales.
+        tol (float): Tolerance in m, rad and normalized units.
+    """
+    a = cl.chunk_actions_world(demos)
+    pos, rot, grip = ddpm.decode(x0, stats)
+    pos, rot = to_world_poses(pos, rot, w["ref_pos"], w["ref_rot"])
+    e_pos = np.abs(pos - a[..., :3]).max()
+    e_rot = (Rotation.from_matrix(rot.reshape(-1, 3, 3)).inv() * Rotation.from_rotvec(a[..., 3:6].reshape(-1, 3))).magnitude().max()
+    e_grip = np.abs(grip - a[..., 6]).max()
+    # The last term allows float32 rounding of the stats at the range ends.
+    inside = np.mean(np.abs(x0[..., :9]) <= 1.0 + tol)
+    ok = inside == 1.0 and max(e_pos, e_rot, e_grip) < tol
+    print(f"{'PASS' if ok else 'FAIL'} targets: {100 * inside:.4f}% of pos/rot6d in [-1, 1] (max |x| "
+          f"{np.abs(x0[..., :9]).max():.6f}), grip range [{x0[..., 9].min():.3f}, {x0[..., 9].max():.3f}]; world round "
+          f"trip pos {e_pos:.2e} m rot {e_rot:.2e} rad grip {e_grip:.2e}", flush=True)
+    if not ok:
+        raise SystemExit("target check failed")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/tool_hang_ddpm.json")
-    ap.add_argument("--run", required=True, help="run directory, e.g. checkpoints/h51")
+    ap.add_argument("--run", required=True, help="run directory, e.g. checkpoints/dp-t_rel")
     ap.add_argument("--steps", type=int, help="gradient steps (overrides the config)")
     ap.add_argument("--n-evals", type=int, help="evaluation points (overrides the config)")
     ap.add_argument("--block-steps", type=int, help="steps per jitted block (overrides the config)")
@@ -97,20 +125,24 @@ def main():
     # ---- data, split, scales (DP: scales from all demos)
     demos = cl.load_demos(cfg["data"])
     val = val_demos(len(demos), cfg["val_ratio"], cfg["split_seed"])
+    w = cl.load_chunks(demos)
     if args.resume:
-        stats, saved_val = load_stats(run_dir / "stats.json", cls=ChunkStats)
+        stats, saved_val = load_stats(run_dir / "stats.json", cls=ddpm.DPStats)
         if not np.array_equal(saved_val, val):
             raise SystemExit("the validation demos differ from stats.json")
     else:
         run_dir.mkdir(parents=True, exist_ok=True)
-        save_stats(run_dir / "stats.json", cl.fit_stats(demos), val)
-        stats, _ = load_stats(run_dir / "stats.json", cls=ChunkStats)
-    ch = cl.make_chunks(demos, stats)
-    is_val = np.isin(ch["demo"], val)
-    tr_idx, va_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val)
+        save_stats(run_dir / "stats.json", ddpm.fit_stats([d["obs"] for d in demos], w), val)
+        stats, _ = load_stats(run_dir / "stats.json", cls=ddpm.DPStats)
+    print(f"pos_max_abs {np.round(1e3 * np.asarray(stats.pos_max_abs), 1).tolist()} mm; rot6d min "
+          f"{np.round(np.asarray(stats.rot6d_min), 3).tolist()} max {np.round(np.asarray(stats.rot6d_max), 3).tolist()}", flush=True)
     # The 10-D targets [pos, rot6d, grip] are built once and kept on the device.
-    data = jax.device_put((ddpm.encode(jnp.asarray(ch["pos"]), jnp.asarray(ch["rot"]), jnp.asarray(ch["grip"])),
-                           ch["obs"]))
+    x0_np, obs_np = ddpm.normalize(w, stats)
+    check_targets(demos, w, x0_np, stats)
+    is_val = np.isin(w["demo"], val)
+    tr_idx, va_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val)
+    data = jax.device_put((x0_np, obs_np))
+    del w
     sched = ddpm.make_schedule(cfg["num_train_timesteps"])
     n_k = cfg["num_train_timesteps"]
     probes = {"val": Probe(va_idx, cfg["probe_draws"], 1, n_k), "trainset": Probe(tr_idx, cfg["probe_draws"], 2, n_k)}

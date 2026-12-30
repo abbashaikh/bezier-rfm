@@ -40,6 +40,63 @@ def tracking_gap(res):
     return pos, np.degrees(rel.magnitude())
 
 
+def _pose_gap(a, b):
+    """Return the position gap in mm and the rotation gap in deg between two actions (7,)."""
+    rot = (Rotation.from_rotvec(a[3:6]).inv() * Rotation.from_rotvec(b[3:6])).magnitude()
+    return 1e3 * np.linalg.norm(a[:3] - b[:3]), np.degrees(rot)
+
+
+def chunk_c0(chunks):
+    """Measure same-step pose jumps between consecutive dense chunks (token j of a call at step k is for step k - 1 + j).
+
+    Args:
+        chunks (list): Per call, absolute actions (T_P, 7), in call order.
+
+    Returns:
+        np.ndarray: Per boundary [c0 pos mm, c0 rot deg, c0start pos mm, c0start rot deg], shape (calls - 1, 4).
+    """
+    out = []
+    for a0, a1 in zip(chunks[:-1], chunks[1:]):
+        # c0: old continuation a0[9] vs new first executed a1[1] (step k + 8); c0start: old last executed a0[8] vs new
+        # start token a1[0] (step k + 7), as the spline c0 (q3 of the old chunk vs q0 of the new one).
+        out.append([*_pose_gap(a0[9], a1[1]), *_pose_gap(a0[8], a1[0])])
+    return np.array(out).reshape(-1, 4)
+
+
+def chunk_diagnostics(jobs, results, log):
+    """Summarize tracking gap, cross-chunk c0 and jerk of dense-chunk rollouts.
+
+    Args:
+        jobs (list): Episode dicts with demo.
+        results (list): Rollout results, in job order.
+        log (dict): Per call absolute actions (T_P, 7) keyed by (demo, call).
+
+    Returns:
+        tuple: Scalar results (dict) and per-episode results (list of dict).
+    """
+    gaps = [tracking_gap(r) for r in results]
+    cont = [chunk_c0([log[(j["demo"], c)] for c in range(r["calls"])]) for j, r in zip(jobs, results)]
+    jerks = [jerk(r["actions"]) for r in results]
+    c = np.concatenate(cont)
+    lin, ang = np.concatenate([j[0] for j in jerks]), np.concatenate([j[1] for j in jerks])
+    out = {
+        "rollout/gap_pos_mm_mean": float(np.mean([g[0].mean() for g in gaps])),
+        "rollout/gap_pos_mm_max": float(max(g[0].max() for g in gaps)),
+        "rollout/gap_rot_deg_mean": float(np.mean([g[1].mean() for g in gaps])),
+        "rollout/gap_rot_deg_max": float(max(g[1].max() for g in gaps)),
+        "rollout/jerk_pos_p95": float(np.percentile(lin, 95)),
+        "rollout/jerk_rot_p95": float(np.percentile(ang, 95)),
+    }
+    for i, name in enumerate(("c0_pos_mm", "c0_rot_deg", "c0start_pos_mm", "c0start_rot_deg")):
+        out[f"rollout/{name}_mean"] = float(c[:, i].mean()) if len(c) else 0.0
+        out[f"rollout/{name}_p95"] = float(np.percentile(c[:, i], 95)) if len(c) else 0.0
+    eps = [{"gap_pos_mm_max": float(g[0].max()), "gap_rot_deg_max": float(g[1].max()),
+            "c0_pos_mm_max": float(k[:, 0].max()) if len(k) else 0.0,
+            "jerk_pos_p95": float(np.percentile(jk[0], 95)), "jerk_rot_p95": float(np.percentile(jk[1], 95))}
+           for g, k, jk in zip(gaps, cont, jerks)]
+    return out, eps
+
+
 def summary(out_file):
     """Print Best and Last-10 test success of the saved results.
 

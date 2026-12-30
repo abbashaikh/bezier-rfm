@@ -1,11 +1,13 @@
-"""H51 Euclidean DDPM on 10-D DP-T action chunks, as diffusers 0.11.1 with DP-T settings (docs/tool_hang/ddpm_plan.md)."""
+"""H51 Euclidean DDPM on 10-D DP-T action chunks relative to the latest achieved grip-site pose, as diffusers 0.11.1 with DP-T
+settings (docs/tool_hang/ddpm_plan.md)."""
 
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from scipy.spatial.transform import Rotation
+
+from bezier_rfm.flow_matching.chunk import ref_pose_from_obs, to_world_poses, world_poses_to_actions
 
 T_P = 10
 TERMS = ("pos", "rot6d", "grip")
@@ -20,6 +22,15 @@ class Schedule(NamedTuple):
     alphas: np.ndarray
     alpha_bar: np.ndarray
     post_var: np.ndarray  # fixed_small posterior variance
+
+
+class DPStats(NamedTuple):
+    """Scales fitted on all demos: DP's low-dim normalizer on relative poses."""
+
+    obs_scale: jnp.ndarray  # (): max |obs| over all dims and steps
+    pos_max_abs: jnp.ndarray  # (3,), m
+    rot6d_min: jnp.ndarray  # (6,)
+    rot6d_max: jnp.ndarray  # (6,)
 
 
 def make_schedule(k=100):
@@ -145,37 +156,70 @@ def decode_rot6d(r6):
     return jnp.stack([b1, b2, jnp.cross(b1, b2)], -2)
 
 
-def encode(pos, rot, grip):
-    """Build the 10-D DDPM chunk vectors [pos, rot6d, grip].
+def fit_stats(obs, w):
+    """Fit the obs scale, the symmetric relative position range and the per-coordinate rot6d range over all tokens.
 
     Args:
-        pos (jnp.ndarray): Normalized positions, shape (..., T_P, 3).
-        rot (jnp.ndarray): Rotation matrices, shape (..., T_P, 3, 3).
-        grip (jnp.ndarray): Raw gripper values, shape (..., T_P).
+        obs (list): Per demo, observations (L, 53).
+        w (dict): Relative windows from demos.load_chunks.
 
     Returns:
-        jnp.ndarray: Chunk vectors, shape (..., T_P, 10).
+        DPStats: Scales.
     """
-    return jnp.concatenate([pos, encode_rot6d(rot), grip[..., None]], -1)
+    r6 = encode_rot6d(w["rot"]).reshape(-1, 6)
+    return DPStats(obs_scale=np.abs(np.concatenate(obs)).max(), pos_max_abs=np.abs(w["pos"].reshape(-1, 3)).max(0),
+                      rot6d_min=r6.min(0), rot6d_max=r6.max(0))
 
 
-def to_actions(x, stats):
-    """Convert chunk vectors to absolute OSC_POSE actions [pos (m), world rotation vector, raw grip].
+def normalize(w, stats):
+    """Build the 10-D DDPM targets [pos / pos_max_abs, min-max scaled rot6d, raw grip] and the scaled obs.
 
     Args:
-        x (np.ndarray): Chunk vectors (host or device array), shape (n, T_P, 10).
-        stats (ChunkStats): Scales.
+        w (dict): Relative windows from demos.load_chunks.
+        stats (DPStats): Scales.
+
+    Returns:
+        tuple: Targets (N, T_P, 10) and obs (N, T_O, 53), float32.
+    """
+    lo, hi = np.asarray(stats.rot6d_min, np.float64), np.asarray(stats.rot6d_max, np.float64)
+    pos = w["pos"] / np.asarray(stats.pos_max_abs, np.float64)
+    r6 = 2.0 * (encode_rot6d(w["rot"]) - lo) / (hi - lo) - 1.0
+    x = np.concatenate([pos, r6, np.asarray(w["grip"], np.float64)[..., None]], -1)
+    return x.astype(np.float32), (w["obs"] / np.asarray(stats.obs_scale, np.float64)).astype(np.float32)
+
+
+def decode(x, stats):
+    """Map DDPM chunk vectors back to relative poses and raw gripper values.
+
+    Args:
+        x (np.ndarray): Chunk vectors, shape (n, T_P, 10).
+        stats (DPStats): Scales.
+
+    Returns:
+        tuple: Relative positions (n, T_P, 3) in m, rotations (n, T_P, 3, 3) and gripper values (n, T_P), float64.
+    """
+    x = np.asarray(x, np.float64)
+    lo, hi = np.asarray(stats.rot6d_min, np.float64), np.asarray(stats.rot6d_max, np.float64)
+    r6 = (x[..., 3:9] + 1.0) / 2.0 * (hi - lo) + lo
+    rot = np.asarray(decode_rot6d(jnp.asarray(r6, jnp.float32)), np.float64)
+    return x[..., :3] * np.asarray(stats.pos_max_abs, np.float64), rot, x[..., 9]
+
+
+def to_actions(x, ref_obs, stats):
+    """Convert relative DDPM chunk vectors to absolute OSC_POSE actions.
+
+    Args:
+        x (np.ndarray): Chunk vectors, shape (n, T_P, 10).
+        ref_obs (np.ndarray): Latest raw observation frame of each chunk, shape (n, 53).
+        stats (DPStats): Scales.
 
     Returns:
         np.ndarray: Actions, shape (n, T_P, 7).
     """
-    x = np.asarray(x)
-    lo, hi = np.asarray(stats.pos_min, np.float64), np.asarray(stats.pos_max, np.float64)
-    pos = (x[..., :3].astype(np.float64) + 1.0) / 2.0 * (hi - lo) + lo
-    rot = np.asarray(decode_rot6d(jnp.asarray(x[..., 3:9])), np.float64)
-    # Same rotation-vector convention as chunk.to_actions; SciPy handles angles at pi.
-    rv = Rotation.from_matrix(rot.reshape(-1, 3, 3)).as_rotvec().reshape(rot.shape[:-2] + (3,))
-    return np.concatenate([pos, rv, x[..., 9:].astype(np.float64)], -1)
+    pos, rot, grip = decode(x, stats)
+    ref_pos, ref_rot = ref_pose_from_obs(ref_obs)
+    pos, rot = to_world_poses(pos, rot, ref_pos, ref_rot)
+    return world_poses_to_actions(pos, rot, grip)
 
 
 def loss(model, sched, x0, eps, k, obs):

@@ -5,9 +5,11 @@ import h5py
 import jax
 import jax.numpy as jnp
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from bezier_rfm.fitting import CONTROL_DT as DT
 from bezier_rfm.fitting import bezier, gripper
+from bezier_rfm.flow_matching.chunk import Z_POS, Z_ROT, ref_pose_from_obs, to_relative_poses
 from bezier_rfm.flow_matching.nonuniform_bezier import T_P, NonUniformStats
 
 K = 4  # segments per window: knots q[0..4], handles H1[0..3]
@@ -19,7 +21,7 @@ KNOTS, HANDLES = np.arange(1, T_P, 2), np.arange(2, T_P, 2)  # token indices of 
 
 
 def load_windows(fits_dir, obs, demo_ids):
-    """Read the pre-packed tau0 = 0 local windows of each demo, unnormalized.
+    """Read the tau0 = 0 local windows of each demo, relative to the latest observed grip-site pose, unnormalized.
 
     Args:
         fits_dir (Path): Directory of demo_<i>.hdf5 files from scripts/fit_local_windows.py or fit_local_windows_notail.py.
@@ -27,8 +29,8 @@ def load_windows(fits_dir, obs, demo_ids):
         demo_ids (list): Demo indices, same order as obs.
 
     Returns:
-        dict: obs (N, 2, 53), pos (N, T_P, 3) in m, rot (N, T_P, 3, 3), grip (N, T_P), tau (N, T_P) in s, demo (N,), t (N,),
-            valid_mask (N, T_P) bool.
+        dict: obs (N, 2, 53), relative pos (N, T_P, 3) in m and rot (N, T_P, 3, 3), grip (N, T_P), tau (N, T_P) in s, demo (N,),
+            t (N,), valid_mask (N, T_P) bool, ref_pos (N, 3), ref_rot (N, 3, 3).
     """
     out = {k: [] for k in ("obs", "pos", "rot", "grip", "tau", "demo", "t", "valid_mask")}
     for o, d in zip(obs, demo_ids):
@@ -48,11 +50,14 @@ def load_windows(fits_dir, obs, demo_ids):
         out["obs"].append(o[np.stack([np.maximum(t - 1, 0), t], 1)])
         for k, v in (*win.items(), ("demo", np.full(n, d)), ("t", t), ("valid_mask", valid)):
             out[k].append(v)
-    return {k: np.concatenate(v) for k, v in out.items()}
+    w = {k: np.concatenate(v) for k, v in out.items()}
+    w["ref_pos"], w["ref_rot"] = ref_pose_from_obs(w["obs"][:, -1])
+    w["pos"], w["rot"] = to_relative_poses(w["pos"], w["rot"], w["ref_pos"], w["ref_rot"])
+    return w
 
 
 def fit_stats(obs, w):
-    """Fit the scales over valid tokens: one global obs scale, the range of control positions, and per-token tau mean and std.
+    """Fit the scales over valid tokens: one global obs scale, the relative pose scales, and per-token tau mean and std.
 
     Args:
         obs (list): Per demo, observations (L, 53).
@@ -62,19 +67,20 @@ def fit_stats(obs, w):
         NonUniformStats: Scales.
     """
     valid = w["valid_mask"]
-    pos = w["pos"][valid]
+    theta = Rotation.from_matrix(w["rot"][valid]).magnitude()
     # Masked mean and std in the same operation order as np.mean / np.std, so an all-True mask gives the same bits.
     count = valid.sum(0)
     mean = np.where(valid, w["tau"], 0.0).sum(0) / count
     dev = w["tau"] - mean
     std = np.sqrt(np.where(valid, dev * dev, 0.0).sum(0) / count)
     # A constant token (tau(q[0]) = 0 in local windows) gets std 1, so its normalized value is 0, not NaN.
-    return NonUniformStats(obs_scale=np.abs(np.concatenate(obs)).max(), pos_min=pos.min(0), pos_max=pos.max(0),
-                           tau_mean=mean, tau_std=np.where(std < 1e-8, 1.0, std))
+    return NonUniformStats(obs_scale=np.abs(np.concatenate(obs)).max(),
+                           pos_scale=np.percentile(np.abs(w["pos"][valid]), 99, axis=0) / Z_POS,
+                           rot_scale=np.percentile(theta, 99) / Z_ROT, tau_mean=mean, tau_std=np.where(std < 1e-8, 1.0, std))
 
 
 def normalize(w, stats):
-    """Scale windows: obs by obs_scale, positions to [-1, 1], gripper unscaled, tau by its per-token z-score.
+    """Scale windows: obs by obs_scale, relative positions by pos_scale (no shift), gripper unscaled, tau by its per-token z-score.
 
     Args:
         w (dict): Windows from load_windows.
@@ -83,10 +89,9 @@ def normalize(w, stats):
     Returns:
         dict: Same keys as w; obs, pos, rot, grip, tau float32.
     """
-    lo, hi = np.asarray(stats.pos_min, np.float64), np.asarray(stats.pos_max, np.float64)
     out = dict(w)
     out["obs"] = (w["obs"] / np.asarray(stats.obs_scale, np.float64)).astype(np.float32)
-    out["pos"] = (2.0 * (w["pos"] - lo) / (hi - lo) - 1.0).astype(np.float32)
+    out["pos"] = (w["pos"] / np.asarray(stats.pos_scale, np.float64)).astype(np.float32)
     out["rot"] = w["rot"].astype(np.float32)
     out["grip"] = w["grip"].astype(np.float32)
     out["tau"] = ((w["tau"] - np.asarray(stats.tau_mean, np.float64)) / np.asarray(stats.tau_std, np.float64)).astype(np.float32)
@@ -94,17 +99,16 @@ def normalize(w, stats):
 
 
 def unnormalize_pos(pos, stats):
-    """Map normalized token positions back to metres.
+    """Map normalized relative positions back to metres.
 
     Args:
-        pos (np.ndarray): Normalized positions, shape (..., 3).
-        stats (NonUniformStats | ChunkStats): Scales with pos_min and pos_max.
+        pos (np.ndarray): Normalized relative positions, shape (..., 3).
+        stats (NonUniformStats): Scales.
 
     Returns:
-        np.ndarray: Positions in m, shape (..., 3), float64.
+        np.ndarray: Relative positions in m, shape (..., 3), float64.
     """
-    lo, hi = np.asarray(stats.pos_min, np.float64), np.asarray(stats.pos_max, np.float64)
-    return (np.asarray(pos, np.float64) + 1.0) / 2.0 * (hi - lo) + lo
+    return np.asarray(pos, np.float64) * np.asarray(stats.pos_scale, np.float64)
 
 
 def unnormalize_tau(tau, stats):

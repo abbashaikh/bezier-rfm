@@ -1,11 +1,12 @@
-"""H55 uniform 0.15 s Bézier chunk data: 9 control tokens per anchor from 3 shifted grid fits (docs/tool_hang/uniform_bezier_rfm_plan.md §4)."""
+"""H55 uniform 0.15 s Bézier chunk data: 9 control tokens per anchor from 3 shifted grid fits, relative to the
+latest achieved grip-site pose (docs/tool_hang/uniform_bezier_rfm_plan.md §4)."""
 
 import h5py
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from baselines.chunk_rfm.flow import ChunkStats
+from baselines.common.demos import fit_stats, normalize, to_relative  # noqa: F401 (scales re-exported for the uniform-Bézier scripts)
 from bezier_rfm.datasets.demos import load_obs  # noqa: F401 (re-exported for the uniform-Bézier scripts)
 from bezier_rfm.fitting import bezier, gripper
 
@@ -41,7 +42,7 @@ def load_fits(fits_dir, demo_ids):
 
 
 def make_windows(obs, fits, demo_ids):
-    """Cut every anchor t = 0 .. L - 2 into a 9-token control window, unnormalized.
+    """Cut every anchor t = 0 .. L - 2 into a 9-token control window relative to the latest observed grip-site pose, unnormalized.
 
     Args:
         obs (list): Per demo, observations (L, 53).
@@ -49,7 +50,8 @@ def make_windows(obs, fits, demo_ids):
         demo_ids (list): Demo indices, same order as obs.
 
     Returns:
-        dict: obs (N, T_O, 53), pos (N, T_P, 3) in m, rot (N, T_P, 3, 3), grip (N, T_P), demo (N,), t (N,).
+        dict: obs (N, T_O, 53), relative pos (N, T_P, 3) in m and rot (N, T_P, 3, 3), grip (N, T_P), demo (N,), t (N,),
+            ref_pos (N, 3), ref_rot (N, 3, 3).
     """
     out = {k: [] for k in ("obs", "pos", "rot", "grip", "demo", "t")}
     for o, grids, d in zip(obs, fits, demo_ids):
@@ -75,40 +77,20 @@ def make_windows(obs, fits, demo_ids):
         out["grip"].append(grip)
         out["demo"].append(np.full(n, d))
         out["t"].append(t)
-    return {k: np.concatenate(v) for k, v in out.items()}
+    return to_relative({k: np.concatenate(v) for k, v in out.items()})
 
 
-def fit_stats(obs, w):
-    """Fit DP's low-dim scales: one global obs scale, and the range of all control positions.
-
-    Args:
-        obs (list): Per demo, observations (L, 53).
-        w (dict): Windows from make_windows.
-
-    Returns:
-        ChunkStats: Scales.
-    """
-    pos = w["pos"].reshape(-1, 3)
-    return ChunkStats(obs_scale=np.abs(np.concatenate(obs)).max(), pos_min=pos.min(0), pos_max=pos.max(0))
-
-
-def normalize(w, stats):
-    """Scale windows as the H50 chunks: obs by obs_scale, positions to [-1, 1], gripper unscaled.
+def unnormalize_pos(pos, stats):
+    """Map normalized relative positions back to metres.
 
     Args:
-        w (dict): Windows from make_windows.
+        pos (np.ndarray): Normalized relative positions, shape (..., 3).
         stats (ChunkStats): Scales.
 
     Returns:
-        dict: Same keys as w; obs, pos, rot, grip float32.
+        np.ndarray: Relative positions in m, shape (..., 3), float64.
     """
-    lo, hi = np.asarray(stats.pos_min, np.float64), np.asarray(stats.pos_max, np.float64)
-    out = dict(w)
-    out["obs"] = (w["obs"] / np.asarray(stats.obs_scale, np.float64)).astype(np.float32)
-    out["pos"] = (2.0 * (w["pos"] - lo) / (hi - lo) - 1.0).astype(np.float32)
-    out["rot"] = w["rot"].astype(np.float32)
-    out["grip"] = w["grip"].astype(np.float32)
-    return out
+    return np.asarray(pos, np.float64) * np.asarray(stats.pos_scale, np.float64)
 
 
 def decode_steps(pos, rot):

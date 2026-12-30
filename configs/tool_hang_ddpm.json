@@ -17,6 +17,6 @@
   "seed": 0,
   "probe_draws": 4096,
   "num_train_timesteps": 100,
-  "num_inference_steps": 100,
+  "ddim_steps": 10,
   "wandb_project": "bezier-rfm"
 }

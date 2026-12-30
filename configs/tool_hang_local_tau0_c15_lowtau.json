@@ -1,7 +1,7 @@
 {
   "arch": "chunk_transformer",
   "data": "data/robomimic/datasets/tool_hang/ph/low_dim_abs.hdf5",
-  "fits_dir": "data/robomimic/datasets/tool_hang/ph/local_tau0_c1.5_k4",
+  "fits_dir": "data/robomimic/datasets/tool_hang/ph/local_tau0_notail_c1.5_k4",
   "t_p": 10,
   "batch": 256,
   "lr": 0.0001,

@@ -1,10 +1,11 @@
-"""H52: train the uniform 0.15 s Bézier RFM-T (9 control tokens) on Tool Hang with DP-T settings
-(docs/tool_hang/uniform_bezier_rfm_plan.md, docs/tool_hang/uniform_bezier_rfm_impl.md §2.5).
+"""Train the relative-pose uniform 0.15 s Bézier RFM-T (9 control tokens relative to the latest achieved grip-site pose
+along table axes, with a dataset-scaled localized prior) on Tool Hang with DP-T settings
+(docs/tool_hang/uniform_bezier_rfm_plan.md).
 
 Run from the repo root:
-    uv run python baselines/scripts/train_uniform_bezier.py --run checkpoints/h52                  # full run (config budget)
-    uv run python baselines/scripts/train_uniform_bezier.py --run checkpoints/h52 --resume         # continue after a stop
-    uv run python baselines/scripts/train_uniform_bezier.py --run checkpoints/h52_smoke --steps 4000 --n-evals 2 --block-steps 1000 --wandb disabled
+    uv run python baselines/scripts/train_uniform_bezier.py --run checkpoints/uniform-bezier_rel                  # full run
+    uv run python baselines/scripts/train_uniform_bezier.py --run checkpoints/uniform-bezier_rel --resume         # continue
+    uv run python baselines/scripts/train_uniform_bezier.py --run checkpoints/uniform-bezier_rel_smoke --demos 0 17 153 --steps 2000 --n-evals 2 --block-steps 1000 --wandb disabled
 The W&B key comes only from the WANDB_API_KEY environment variable.
 """
 
@@ -29,7 +30,7 @@ from bezier_rfm.training import ANGLE_BINS, decay_mask, init_wandb, load_resume,
 class Probe:
     """Fixed chunks, flow times and prior draws for the offline loss of one chunk set."""
 
-    def __init__(self, idx, n, seed, t_p):
+    def __init__(self, idx, n, seed, t_p, rot_scale):
         """Draw the fixed probe of a set.
 
         Args:
@@ -37,46 +38,52 @@ class Probe:
             n (int): Number of draws.
             seed (int): Seed of the fixed choice.
             t_p (int): Tokens per chunk.
+            rot_scale (float): Rotation scale s_r in rad.
         """
         rng = np.random.default_rng(seed)
         self.rows = jnp.asarray(rng.choice(idx, n))
         # Stratified flow times: every tenth of [0, 1] gets n / 10 draws.
         self.t = jnp.asarray((np.arange(n) % 10 + rng.random(n)) / 10, jnp.float32)
-        self.x0 = chunk.sample_prior(jax.random.PRNGKey(seed + 100), n, t_p)
+        self.x0 = chunk.sample_prior(jax.random.PRNGKey(seed + 100), n, rot_scale, t_p)
 
 
 @jax.jit
-def _probe_se(model, x0, x1, t, obs):
-    xt, u = chunk.geodesic(x0, x1, t)
-    return (model(chunk.encode(xt), obs, t) - u) ** 2, jnp.linalg.norm(u[..., 3:6], axis=-1)
+def _probe_se(model, x0, x1, t, obs, rot_scale):
+    xt, u = chunk.geodesic(x0, x1, t, rot_scale)
+    # Angles in physical rad: the rotation target is omega / s_r.
+    return (model(chunk.encode(xt), obs, t) - u) ** 2, rot_scale * jnp.linalg.norm(u[..., 3:6], axis=-1)
 
 
-def offline_loss(model, data, probe):
+def offline_loss(model, data, probe, rot_scale):
     """Compute the term MSEs and the rotation MSE per angle bin on a probe.
 
     Args:
         model (nnx.Module): EMA model in eval mode.
         data (tuple): Device targets (chunk.ChunkState) and observations (N, 2, 53) of all chunks.
         probe (Probe): Fixed chunks, flow times and prior draws.
+        rot_scale (float): Rotation scale s_r in rad.
 
     Returns:
         dict: Scalar losses.
     """
     x1, obs = data
-    se, theta = (np.asarray(a) for a in _probe_se(model, probe.x0, take(x1, probe.rows), probe.t, obs[probe.rows]))
+    se, theta = (np.asarray(a) for a in _probe_se(model, probe.x0, take(x1, probe.rows), probe.t, obs[probe.rows],
+                                                        rot_scale))
     out = {"loss/pos": float(se[..., :3].mean()), "loss/rot": float(se[..., 3:6].mean()),
            "loss/grip": float(se[..., 6].mean()), "loss/total": float(se.mean())}
     rot = se[..., 3:6].mean(-1)
     for name, lo, hi in ANGLE_BINS:
         m = (theta >= lo) & (theta < hi)
-        out[f"rot_bin/{name}"] = float(rot[m].mean())
+        # The localized prior leaves the high-angle bins empty; skip them rather than log NaN.
+        if m.any():
+            out[f"rot_bin/{name}"] = float(rot[m].mean())
     return out
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/tool_hang_uniform_bezier.json")
-    ap.add_argument("--run", required=True, help="run directory, e.g. checkpoints/h52")
+    ap.add_argument("--run", required=True, help="run directory, e.g. checkpoints/uniform-bezier_rel")
     ap.add_argument("--steps", type=int, help="gradient steps (overrides the config)")
     ap.add_argument("--n-evals", type=int, help="evaluation points (overrides the config)")
     ap.add_argument("--block-steps", type=int, help="steps per jitted block (overrides the config)")
@@ -117,12 +124,16 @@ def main():
         run_dir.mkdir(parents=True, exist_ok=True)
         save_stats(run_dir / "stats.json", ub.fit_stats(obs, w), val)
         stats, _ = load_stats(run_dir / "stats.json", cls=chunk.ChunkStats)
+    rot_scale = float(stats.rot_scale)
+    print(f"pos_scale {np.round(1e3 * np.asarray(stats.pos_scale), 1).tolist()} mm; rot_scale {np.degrees(rot_scale):.2f} deg",
+          flush=True)
     ch = ub.normalize(w, stats)
+    del w
     is_val = np.isin(ch["demo"], val)
     tr_idx, va_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val)
     data = jax.device_put((chunk.ChunkState(ch["pos"], ch["rot"], ch["grip"]), ch["obs"]))
     # A demo subset without validation demos (local smoke test) has no val probe.
-    probes = {name: Probe(idx, cfg["probe_draws"], seed, cfg["t_p"])
+    probes = {name: Probe(idx, cfg["probe_draws"], seed, cfg["t_p"], rot_scale)
               for name, idx, seed in (("val", va_idx, 1), ("trainset", tr_idx, 2)) if len(idx)}
     if not args.resume:
         cfg.update({"val_demos": val.tolist(), "n_train_chunks": len(tr_idx), "n_val_chunks": len(va_idx),
@@ -141,8 +152,9 @@ def main():
         ki, k0, kt = jax.random.split(key, 3)
         # Batch indices are drawn inside the scan from the training chunks on the device.
         idx = tr_dev[jax.random.randint(ki, (cfg["batch"],), 0, tr_dev.shape[0])]
-        x0 = chunk.sample_prior(k0, cfg["batch"], cfg["t_p"])
-        terms, theta = chunk.loss(m, x0, take(x1_all, idx), jax.random.uniform(kt, (cfg["batch"],)), obs_all[idx])
+        x0 = chunk.sample_prior(k0, cfg["batch"], rot_scale, cfg["t_p"])
+        terms, theta = chunk.loss(m, x0, take(x1_all, idx), jax.random.uniform(kt, (cfg["batch"],)), obs_all[idx],
+                                     rot_scale)
         terms = terms.mean(0)
         aux = jnp.concatenate([terms, jnp.stack([theta.max(), jnp.mean(theta > np.pi - 1e-2)])])
         return terms @ chunk.WEIGHTS, aux
@@ -183,11 +195,11 @@ def main():
             nnx.update(ema_model, ema)
             t0 = time.time()
             for name, probe in probes.items():
-                rec.update({f"{name}/{k}": v for k, v in offline_loss(ema_model, data, probe).items()})
+                rec.update({f"{name}/{k}": v for k, v in offline_loss(ema_model, data, probe, rot_scale).items()})
             save_checkpoint(run_dir, jax.device_get(ema), name=f"ema_{step:07d}.pkl")
             save_resume(run_dir / "resume.pkl", carry, b + 1)
             line += "".join(f" | {name} loss {rec[f'{name}/loss/total']:.4f} rot bins "
-                            + " ".join(f"{rec[f'{name}/rot_bin/{n}']:.4f}" for n, _, _ in ANGLE_BINS) for name in probes)
+                            + " ".join(f"{rec.get(f'{name}/rot_bin/{n}', float('nan')):.4f}" for n, _, _ in ANGLE_BINS) for name in probes)
             line += f" | eval {time.time() - t0:.0f}s"
             with open(run_dir / "metrics.jsonl", "a") as f:
                 f.write(json.dumps(rec) + "\n")
